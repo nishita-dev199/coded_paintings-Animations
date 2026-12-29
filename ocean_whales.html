@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sperm Whales and the Sunlit Reef</title>
+<meta name="claude:search" content="An animated 3D underwater world drawn entirely in code. A family of sperm whales swims under bright sunbeams while a calf loops around its mother, above a coral reef with schools of fish, seahorses and an octopus. Drag to look around, zoom, and switch between views.">
+<style>
+  html,body{margin:0;height:100%;background:#02202e;overflow:hidden}
+  canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+  canvas:active{cursor:grabbing}
+  #bar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;gap:4px;white-space:nowrap;
+       padding:6px;border-radius:999px;background:rgba(0,12,22,.55);font:13px system-ui,sans-serif;color:#e8f6fb}
+  button{border:0;cursor:pointer;font:inherit;color:inherit;background:none;padding:6px 12px;border-radius:999px}
+  button[aria-pressed="true"]{background:rgba(255,255,255,.18)}
+  #err{position:fixed;inset:0;display:none;place-content:center;color:#eee;font:15px system-ui;text-align:center;padding:24px}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Animated underwater scene with a family of sperm whales above a coral reef"></canvas>
+<div id="bar">
+  <button data-v="0" aria-pressed="true">Whole ocean</button>
+  <button data-v="1" aria-pressed="false">Mother &amp; calf</button>
+  <button data-v="2" aria-pressed="false">Reef life</button>
+</div>
+<div id="err">This animation needs WebGL, which this browser has turned off or doesn't support.</div>
+<script>
+(() => {
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl', {antialias: true, alpha: false});
+if (!gl) { document.getElementById('err').style.display = 'grid'; return; }
+
+/* ====================================================================== shaders */
+const COMMON = `
+float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){return noise(p)*.55+noise(p*2.13+3.1)*.3+noise(p*4.41+7.7)*.15;}
+const vec3 SUN=vec3(.22,.94,-.26);
+/* colour of open water seen in direction d */
+vec3 water(vec3 d){
+  float y=d.y;
+  vec3 c=mix(vec3(.004,.050,.092),vec3(.012,.215,.325),smoothstep(-.45,.08,y));
+  c=mix(c,vec3(.10,.50,.64),smoothstep(.02,.55,y));
+  float s=max(dot(d,normalize(vec3(.2,.62,-.76))),0.);
+  c+=vec3(.30,.62,.66)*pow(s,7.)*.75+vec3(.75,.95,.92)*pow(s,40.)*.55;
+  return c;
+}
+/* moving net of light thrown by the waves */
+float caustic(vec2 p,float t){
+  p+=vec2(noise(p*.6+t*.15),noise(p*.6-t*.12+5.))*1.3;
+  float a=noise(p+vec2(t*.35,t*.21)), b=noise(p*1.17+vec2(-t*.27,t*.31)+11.);
+  return pow(max(0.,1.-abs(a-b)*3.2),5.);
+}
+`;
+const FOG = `
+uniform vec3 uEye; uniform float uTime;
+vec3 underwater(vec3 col,vec3 wp){
+  vec3 d=wp-uEye; float l=length(d);
+  float f=1.-exp(-max(l-7.,0.)*.030);
+  return mix(col,water(d/l),f);
+}
+vec3 sunlit(vec3 base,vec3 n,vec3 V,vec3 wp,float gloss,float spec){
+  float d=max(dot(n,SUN),0.);
+  float up=max(n.y,0.);
+  vec3 amb=mix(vec3(.10,.17,.24),vec3(.30,.55,.66),n.y*.5+.5);
+  float ca=caustic(wp.xz*.85+wp.y*.25,uTime)*smoothstep(-.1,.8,n.y);
+  vec3 c=base*(amb+vec3(.95,1.02,.94)*d*.85+vec3(.75,1.,.95)*ca*.75);
+  c+=vec3(.55,.85,.9)*pow(max(dot(n,normalize(SUN+V)),0.),gloss)*spec;
+  c+=vec3(.10,.36,.46)*pow(1.-max(dot(n,V),0.),3.)*(.35+.5*up);
+  return c;
+}
+`;
+
+const bgVS = `attribute vec3 aPos; varying vec2 vQ; void main(){vQ=aPos.xy; gl_Position=vec4(aPos.xy,0.,1.);}`;
+const bgFS = `precision highp float;` + COMMON + `
+uniform vec3 uEye,uR,uU,uF; uniform vec2 uLens; uniform float uTime; varying vec2 vQ;
+void main(){
+  vec3 d=normalize(uF+uR*vQ.x*uLens.x+uU*vQ.y*uLens.y);
+  vec3 c=water(d);
+  if(d.y>.04){                                   /* the rippling surface from below */
+    float t=(13.-uEye.y)/d.y;
+    vec2 p=uEye.xz+d.xz*t;
+    float w=fbm(p*.22+vec2(uTime*.12,uTime*.07))-fbm(p*.31-vec2(uTime*.09,uTime*.11)+4.);
+    float glint=pow(max(0.,1.-abs(w)*3.),3.);
+    float near=exp(-t*.028)*smoothstep(.04,.3,d.y);
+    c+=vec3(.45,.80,.82)*glint*near*.8;
+    c+=vec3(.9,1.,.96)*pow(glint,3.)*near*smoothstep(.2,.7,fbm(p*.07+2.))*.9;
+  }
+  gl_FragColor=vec4(c,1.);
+}`;
+const rayFS = `precision highp float;` + COMMON + `
+uniform float uTime,uAspect,uYaw; varying vec2 vQ;
+void main(){
+  vec2 p=vec2((vQ.x-.22+uYaw*.8)*uAspect, vQ.y-1.75);
+  float a=atan(p.x,-p.y), r=length(p);
+  float s=smoothstep(.45,.9,noise(vec2(a*11.+uTime*.16,1.)))*.7
+         +smoothstep(.5,.95,noise(vec2(a*27.-uTime*.23,7.)))*.45
+         +smoothstep(.3,.9,noise(vec2(a*5.+uTime*.07,3.)))*.35;
+  float fall=exp(-max(r-.6,0.)*.95)*smoothstep(-.75,.55,vQ.y);
+  vec3 c=vec3(.42,.78,.80)*s*fall*.30;
+  c+=vec3(.75,.95,.90)*exp(-r*2.3)*.55;
+  c+=(hash(vQ*431.+fract(uTime))-.5)/255.;     /* stops banding */
+  gl_FragColor=vec4(c,1.);
+}`;
+
+/* ---------- whales ---------- */
+const whaleVS = `
+uniform mat4 uVP,uM; uniform float uPhase,uAmp,uTurn;
+attribute vec3 aPos,aNrm,aCol,aEx;
+varying vec3 vN,vP,vL; varying float vPart;
+void main(){
+  vec3 p=aPos,n=aNrm;
+  float s=.5-p.x, q=max(s-.22,0.);
+  float wave=sin(uPhase-s*3.8);
+  float bend=uAmp*q*q*wave;
+  float slope=uAmp*(2.*q*wave-3.8*q*q*cos(uPhase-s*3.8));     /* d bend / ds */
+  float tip=max(s-.95,0.);
+  bend+=tip*sin(uPhase-5.)*uAmp*2.2;
+  p.y+=bend; p.z+=uTurn*q*q;
+  n.x+=slope*n.y;
+  vec4 wp=uM*vec4(p,1.);
+  vP=wp.xyz; vN=mat3(uM)*n; vL=aPos; vPart=aEx.x;
+  gl_Position=uVP*wp;
+}`;
+const whaleFS = `precision highp float;` + COMMON + FOG + `
+uniform vec3 uSkin; uniform float uSeed,uYoung;
+varying vec3 vN,vP,vL; varying float vPart;
+void main(){
+  vec3 V=normalize(uEye-vP), n=normalize(vN);
+  if(dot(n,V)<0.) n=-n;
+  float s=.5-vL.x, az=abs(vL.z);
+  /* wrinkled hide behind the head */
+  vec2 wq=vec2(vL.x*16.+uSeed, vL.y*150.+noise(vL.xy*30.)*2.5);
+  float r0=noise(wq), r1=noise(wq+vec2(0.,.45));
+  float wr=smoothstep(.27,.42,s)*(1.-smoothstep(.8,.95,s))*step(vPart,.5);
+  n=normalize(n+vec3(0.,(r1-r0)*.55*wr,0.));
+  vec3 col=uSkin*(.72+.55*fbm(vec2(vL.x*9.+uSeed,(vL.y+vL.z)*14.)));
+  col*=1.-wr*.18*smoothstep(.55,.2,r0);
+  /* long pale scars from squid on the huge head */
+  float sc=abs(noise(vec2(vL.x*7.+vL.y*11.+uSeed, vL.y*46.-vL.x*9.+vL.z*30.))-.5);
+  col+=vec3(.16,.18,.19)*smoothstep(.022,.002,sc)*(1.-smoothstep(.2,.45,s))*smoothstep(.55,.8,noise(vL.xy*12.+uSeed))*(1.-uYoung*.7);
+  /* pale belly blotches */
+  float belly=smoothstep(.55,.72,fbm(vec2(vL.x*11.+uSeed*2.,vL.z*22.)))*smoothstep(-.05,-.095,vL.y)*smoothstep(.25,.45,s);
+  col=mix(col,vec3(.55,.60,.62),belly*.75);
+  if(vPart>.5 && vPart<1.5){                      /* narrow lower jaw with white lips */
+    float lip=smoothstep(-.083,-.069,vL.y)*(1.-smoothstep(.22,.3,s));
+    col=mix(col,vec3(.66,.66,.62),lip*(.65+.35*noise(vL.xz*90.)));
+  }
+  if(vPart<.5){
+    /* mouth line */
+    float my=-.064-.012*smoothstep(.1,.32,s);
+    col*=1.-.55*exp(-pow((vL.y-my)/.0028,2.))*step(.03,s)*(1.-step(.3,s));
+    /* eye with its folds */
+    vec2 e=vec2((s-.318)/.0105,(vL.y+.047)/.0075);
+    float el=length(e)+step(az,.04)*9.;
+    col*=1.-.35*exp(-pow((el-1.9)/.5,2.));
+    col=mix(col,vec3(.004,.006,.008),1.-smoothstep(.85,1.15,el));
+    col+=vec3(.9,1.,1.)*(1.-smoothstep(.12,.3,length(e-vec2(.3,.35))))*step(el,1.)*.9;
+  }
+  vec3 c=sunlit(col,n,V,vP,34.,.22);
+  gl_FragColor=vec4(underwater(c,vP),1.);
+}`;
+
+/* ---------- reef, seahorses, octopus ---------- */
+const reefVS = `
+uniform mat4 uVP,uM; uniform float uTime,uFlutter;
+attribute vec3 aPos,aNrm,aCol,aEx;           /* aEx: sway weight, material, phase */
+varying vec3 vN,vP,vC,vL; varying float vMat;
+void main(){
+  vec3 p=aPos;
+  p.z+=sin(uTime*14.+aPos.y*60.)*uFlutter*aEx.x*.03;
+  vec4 wp=uM*vec4(p,1.);
+  if(uFlutter<.5){
+    wp.x+=(sin(uTime*1.1+aEx.z+wp.y*.9)*.20+sin(uTime*.6+wp.z)*.08)*aEx.x;
+    wp.z+=cos(uTime*.9+aEx.z*1.7+wp.y)*.10*aEx.x;
+  }
+  vP=wp.xyz; vN=mat3(uM)*aNrm; vC=aCol; vL=aPos; vMat=aEx.y;
+  gl_Position=uVP*wp;
+}`;
+const reefFS = `precision highp float;` + COMMON + FOG + `
+varying vec3 vN,vP,vC,vL; varying float vMat;
+void main(){
+  vec3 V=normalize(uEye-vP), n=normalize(vN);
+  if(dot(n,V)<0.) n=-n;
+  vec3 col=vC; float gloss=24., spec=.08, glow=0.;
+  if(vMat<.5){                                     /* sand and rubble */
+    float g=noise(vP.xz*16.), m=fbm(vP.xz*.55);
+    float rip=sin(vP.x*3.2+fbm(vP.xz*.8)*6.);
+    col*=.8+.3*g+.07*rip;
+    col=mix(col,vec3(.13,.19,.15),smoothstep(.45,.68,m));
+    col=mix(col,vec3(.36,.17,.22),smoothstep(.62,.8,fbm(vP.xz*1.7+9.))*.6);
+    n=normalize(n+vec3(noise(vP.xz*5.)-.5,0.,noise(vP.xz*5.+3.)-.5)*.7);
+  } else if(vMat<1.5){                             /* coral polyps */
+    float d=noise(vP.xy*26.+vP.z*17.), e=noise(vP.zy*9.);
+    col*=.7+.45*e+.5*smoothstep(.62,.85,d);
+  } else if(vMat<2.5){                             /* brain coral grooves */
+    vec2 q=vL.xz*5.5+vL.y*2.;
+    float g=sin((q.x+fbm(q)*4.5)*4.2);
+    col*=.62+.55*smoothstep(-.5,.5,g);
+  } else if(vMat<3.5){                             /* leaves and fans let light through */
+    col*=.75+.4*noise(vP.xy*11.);
+    col+=vC*max(-dot(n,SUN),0.)*.5;
+  } else if(vMat<4.5){                             /* rock */
+    col*=.55+.8*fbm(vP.xz*3.+vP.y*2.);
+    col=mix(col,vec3(.40,.17,.26),smoothstep(.6,.75,fbm(vP.xy*2.4+vP.z))*.7);
+  } else if(vMat<5.5){                             /* seahorse */
+    float d=noise(vL.xy*95.+vL.z*60.);
+    col*=.75+.5*noise(vL.xy*22.);
+    col=mix(col,vec3(.96,.88,.66),smoothstep(.72,.86,d)*.8);
+    col*=1.-.3*smoothstep(.65,1.,sin(vL.y*95.));
+    gloss=40.; spec=.3; glow=.12;
+  } else if(vMat<6.5){                             /* octopus skin */
+    float a=fbm(vL.xy*9.+vL.z*7.), b=noise(vL.xy*38.+vL.z*31.);
+    col*=.6+.75*a;
+    col=mix(col,vec3(.82,.56,.44),smoothstep(.7,.9,b)*.55);
+    n=normalize(n+(vec3(noise(vP.xy*34.),noise(vP.yz*34.),noise(vP.zx*34.))-.5)*.55);
+    gloss=30.; spec=.34; glow=.07;
+  } else if(vMat<7.5){                             /* suckers */
+    gloss=20.; spec=.18; glow=.1;
+  } else if(vMat<8.5){                             /* eye */
+    gloss=90.; spec=1.3; glow=.2;
+  }
+  if(vMat>.5 && vMat<3.5) glow=.13;
+  vec3 c=sunlit(col,n,V,vP,gloss,spec)+col*glow;
+  gl_FragColor=vec4(underwater(c,vP),1.);
+}`;
+
+/* ---------- fish ---------- */
+const fishVS = `
+uniform mat4 uVP,uM; uniform float uPhase;
+attribute vec3 aPos,aNrm,aCol,aEx;
+varying vec3 vN,vP,vL; varying float vPart;
+void main(){
+  vec3 p=aPos;
+  float back=max(.2-p.x,0.);
+  p.z+=sin(uPhase+p.x*5.5)*back*back*.34;
+  if(aEx.x>1.5) p.y+=sin(uPhase*1.3+p.x*9.)*.012;
+  vec4 wp=uM*vec4(p,1.);
+  vP=wp.xyz; vN=mat3(uM)*aNrm; vL=aPos; vPart=aEx.x;
+  gl_Position=uVP*wp;
+}`;
+const fishFS = `precision highp float;` + COMMON + FOG + `
+uniform float uKind;
+varying vec3 vN,vP,vL; varying float vPart;
+void main(){
+  vec3 V=normalize(uEye-vP), n=normalize(vN);
+  if(dot(n,V)<0.) n=-n;
+  float x=vL.x, y=vL.y; vec3 col; float spec=.35;
+  if(uKind<.5){          /* yellow tang */
+    col=mix(vec3(.98,.72,.03),vec3(1.,.86,.12),noise(vL.xy*14.));
+    col=mix(col,vec3(.97,.97,.9),exp(-pow((x+.3)/.05,2.)-pow(y/.02,2.)));
+  } else if(uKind<1.5){  /* blue fusilier with yellow tail */
+    col=mix(vec3(.72,.82,.86),vec3(.03,.24,.66),smoothstep(-.05,.07,y));
+    col=mix(col,vec3(.98,.80,.10),max(smoothstep(-.22,-.4,x),exp(-pow((y-.035+x*.04)/.018,2.))));
+    spec=.6;
+  } else if(uKind<2.5){  /* anthias */
+    col=mix(vec3(1.,.40,.12),vec3(.95,.20,.42),smoothstep(.2,-.3,x));
+    col=mix(col,vec3(.9,.5,.9),exp(-pow((y+.02-(x-.3)*.25)/.012,2.))*step(.1,x));
+  } else if(uKind<3.5){  /* clownfish */
+    col=vec3(.98,.36,.03);
+    float b=min(min(abs(x-.24-y*.15),abs(x+.02+y*y*1.5)),abs(x+.32));
+    col=mix(col,vec3(.02),1.-smoothstep(.052,.064,b));
+    col=mix(col,vec3(.96,.96,.94),1.-smoothstep(.036,.048,b));
+  } else if(uKind<4.5){  /* butterflyfish */
+    col=mix(vec3(.94,.94,.86),vec3(1.,.76,.05),smoothstep(.0,-.28,x));
+    col=mix(col,vec3(.02),exp(-pow((x-.31+y*.12)/.033,4.)));
+    col*=1.-.45*smoothstep(.55,1.,sin((x+y*1.2)*75.))*step(x,.22)*step(-.22,x);
+  } else {               /* silver sardines */
+    col=mix(vec3(.74,.80,.84),vec3(.12,.24,.30),smoothstep(.0,.08,y));
+    spec=.9;
+  }
+  if(vPart<.5){
+    col*=.9+.16*noise(vec2(x*90.,y*110.));
+    col*=1.-.2*exp(-pow((x-.2-y*y*2.)/.008,2.));
+    float e=length(vec2(x-.335,y-.028));
+    col=mix(col,vec3(.93,.82,.45),1.-smoothstep(.036,.044,e));
+    col=mix(col,vec3(.01),1.-smoothstep(.022,.028,e));
+    col+=vec3(1.)*(1.-smoothstep(.004,.012,length(vec2(x-.343,y-.037))));
+  } else {
+    col*=.78+.3*smoothstep(-.3,.8,sin((y*2.+x*.6)*90.));
+  }
+  vec3 c=sunlit(col,n,V,vP,44.,spec)+col*.16;
+  gl_FragColor=vec4(underwater(c,vP),1.);
+}`;
+
+/* ---------- marine snow and bubbles ---------- */
+const dotVS = `
+uniform mat4 uVP; uniform float uTime,uPx,uMode;
+attribute vec3 aPos; attribute vec3 aNrm;  /* aNrm.x random */
+varying float vA;
+void main(){
+  vec3 p=aPos; float k=aNrm.x;
+  if(uMode<.5){
+    p.x=mod(p.x-uTime*(.25+k*.25)+22.,44.)-22.;
+    p.y+=sin(uTime*.4+k*30.)*.4;
+    vA=.18+.35*k;
+  } else if(uMode<1.5){
+    float h=mod(uTime*(.5+k*.6)+k*20.,14.);
+    p.y+=h; p.x+=sin(h*2.5+k*40.)*.16; vA=.8*(1.-h/14.);
+  } else vA=aNrm.y;
+  gl_Position=uVP*vec4(p,1.);
+  gl_PointSize=clamp(uPx*(uMode<.5?.035+k*.045:.07+k*.1)/gl_Position.w,1.,28.);
+}`;
+const dotFS = `precision highp float; uniform float uMode; varying float vA;
+void main(){
+  vec2 q=gl_PointCoord-.5; float d=length(q)*2.;
+  if(uMode<.5) gl_FragColor=vec4(.65,.9,.95,max(0.,1.-d)*vA);
+  else {
+    float ring=smoothstep(.5,.85,d)*(1.-smoothstep(.85,1.,d));
+    float glint=1.-smoothstep(.05,.16,length(q+vec2(.14,.16)));
+    gl_FragColor=vec4(.8,.97,1.,(ring*.8+glint+max(0.,1.-d)*.12)*vA);
+  }
+}`;
+
+const NAMES = ['aPos', 'aNrm', 'aCol', 'aEx'];
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [t, src] of [[gl.VERTEX_SHADER, 'precision highp float;' + vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(t);
+    gl.shaderSource(sh, src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  }
+  NAMES.forEach((n, i) => gl.bindAttribLocation(p, i, n));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(p, i).name; u[name] = gl.getUniformLocation(p, name); }
+  return {p, u};
+}
+const Bg = program(bgVS, bgFS), Rays = program(bgVS, rayFS), Whale = program(whaleVS, whaleFS),
+      Reef = program(reefVS, reefFS), Fish = program(fishVS, fishFS), Dots = program(dotVS, dotFS);
+
+/* ====================================================================== maths */
+let seed = 11;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const rr = (a, b) => a + rnd() * (b - a);
+const add = (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const mulS = (a, s) => [a[0]*s, a[1]*s, a[2]*s];
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const norm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+function mm(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  return o;
+}
+/* place a model whose nose points along +x */
+function frameAt(pos, fwd, scale, roll = 0) {
+  const f = norm(fwd), r0 = norm(cross(f, [0, 1, 0])), u0 = cross(r0, f);
+  const c = Math.cos(roll), s = Math.sin(roll);
+  const u = add(mulS(u0, c), mulS(r0, s)), r = sub(mulS(r0, c), mulS(u0, s));
+  return new Float32Array([f[0]*scale, f[1]*scale, f[2]*scale, 0, u[0]*scale, u[1]*scale, u[2]*scale, 0,
+                           r[0]*scale, r[1]*scale, r[2]*scale, 0, pos[0], pos[1], pos[2], 1]);
+}
+const IDENT = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+
+/* ====================================================================== geometry */
+/* every surface is a function fn(u,v) -> point; normals come from its slopes */
+function surface(out, nu, nv, fn, col, ex) {
+  const P = [];
+  for (let i = 0; i <= nu; i++) { P.push([]); for (let j = 0; j <= nv; j++) P[i].push(fn(i / nu, j / nv)); }
+  const vert = (i, j) => {
+    const p = P[i][j];
+    let du = sub(P[Math.min(nu, i+1)][j], P[Math.max(0, i-1)][j]);
+    let dv = sub(P[i][Math.min(nv, j+1)], P[i][Math.max(0, j-1)]);
+    if (i > 0 && j === 0 || i > 0 && j === nv) dv = sub(P[i][1 % (nv+1)], P[i][nv-1]);   /* closed seam */
+    let n = cross(du, dv);
+    if (Math.hypot(...n) < 1e-9) n = sub(p, P[i === 0 ? 1 : nu - 1][j]);
+    n = norm(n);
+    const c = typeof col === 'function' ? col(i / nu, j / nv) : col;
+    const e = typeof ex === 'function' ? ex(i / nu, j / nv) : ex;
+    out.push(p[0], p[1], p[2], n[0], n[1], n[2], c[0], c[1], c[2], e[0], e[1], e[2]);
+  };
+  for (let i = 0; i < nu; i++) for (let j = 0; j < nv; j++) {
+    vert(i, j); vert(i+1, j); vert(i, j+1); vert(i+1, j); vert(i+1, j+1); vert(i, j+1);
+  }
+}
+/* tube around a path, radius(u), with optional bumps(u,angle) */
+function tube(out, nu, nv, path, radius, col, ex, bump) {
+  const rings = [];
+  for (let i = 0; i <= nu; i++) {
+    const u = i / nu, T = norm(sub(path(Math.min(1, u + .01)), path(Math.max(0, u - .01))));
+    const N = norm(cross(T, Math.abs(T[2]) < .9 ? [0, 0, 1] : [0, 1, 0])), B = cross(T, N);
+    rings.push({p: path(u), N, B});
+  }
+  surface(out, nu, nv, (u, v) => {
+    const g = rings[Math.round(u * nu)], a = v * 6.28318;
+    const r = radius(u) * (bump ? bump(u, a) : 1);
+    return add(g.p, add(mulS(g.N, Math.cos(a) * r), mulS(g.B, Math.sin(a) * r)));
+  }, col, ex);
+}
+const ball = (out, c, rx, ry, rz, col, ex, nu = 10, nv = 14, bump) => surface(out, nu, nv, (u, v) => {
+  const ph = u * Math.PI, a = v * 6.28318, k = bump ? bump(u, v) : 1;
+  return [c[0] + Math.sin(ph) * Math.cos(a) * rx * k, c[1] + Math.cos(ph) * ry * k, c[2] + Math.sin(ph) * Math.sin(a) * rz * k];
+}, col, ex);
+function mesh(data, usage = gl.STATIC_DRAW) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), usage);
+  return {b, n: data.length / 12};
+}
+function draw(m, mode = gl.TRIANGLES) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, m.b);
+  for (let i = 0; i < 4; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 3, gl.FLOAT, false, 48, i * 12); }
+  gl.drawArrays(mode, 0, m.n);
+}
+
+/* ---------- sperm whale, length 1, nose at x=+0.5 ---------- */
+const STA = [0,    .012, .035, .08,  .16,  .26,  .34,  .43,  .53,  .63,  .73,  .83,  .91,  .965, 1];
+const TOP = [.030, .068, .090, .103, .110, .112, .108, .106, .096, .078, .057, .035, .021, .015, .010];
+const BOT = [-.030,-.056,-.066,-.072,-.078,-.092,-.108,-.116,-.106,-.083,-.056,-.033,-.020,-.013,-.010];
+const WID = [.020, .046, .062, .071, .078, .086, .097, .103, .095, .072, .046, .023, .013, .010, .008];
+function curve(tab, s) {
+  let i = 0; while (i < STA.length - 2 && s > STA[i+1]) i++;
+  const t = clamp((s - STA[i]) / (STA[i+1] - STA[i]), 0, 1), k = j => tab[clamp(j, 0, tab.length - 1)];
+  const a = k(i), b = k(i+1), m0 = (b - k(i-1)) * .5 * (i ? 1 : 2), m1 = (k(i+2) - a) * .5;
+  const v = (2*t*t*t-3*t*t+1)*a + (t*t*t-2*t*t+t)*m0 + (-2*t*t*t+3*t*t)*b + (t*t*t-t*t)*m1;
+  return clamp(v, Math.min(a, b) - .004, Math.max(a, b) + .004);
+}
+function buildWhale() {
+  const out = [], Z = [0, 0, 0];
+  const hump = s => .016 * Math.exp(-(((s - .645) / .03) ** 2)) + [.705, .76, .81, .855].reduce((h, c) => h + .006 * Math.exp(-(((s - c) / .013) ** 2)), 0);
+  surface(out, 96, 48, (u, v) => {
+    const cap = .06, a = v * 6.28318;
+    const s = u < cap ? 0 : Math.pow((u - cap) / (1 - cap), 1.15);
+    const shrink = u < cap ? Math.sin(u / cap * Math.PI / 2) : 1;
+    const round = u < cap ? (1 - Math.cos(u / cap * Math.PI / 2)) * .014 : .014;
+    const n = 3.1 - 1.05 * smooth(.2, .45, s);                  /* boxy head, round body */
+    const ca = Math.cos(a), sa = Math.sin(a), e = 2 / n;
+    const cy = Math.sign(ca) * Math.pow(Math.abs(ca), e), cz = Math.sign(sa) * Math.pow(Math.abs(sa), e);
+    const top = curve(TOP, s) + hump(s) * Math.pow(Math.max(ca, 0), 6), bot = curve(BOT, s);
+    const mid = (top + bot) / 2, hh = (top - bot) / 2;
+    return [.514 - round - s, mid + cy * hh * shrink, cz * curve(WID, s) * shrink];
+  }, Z, [0, 0, 0]);
+  /* slender lower jaw slung under the head */
+  tube(out, 30, 12, u => [.475 - u * .25, curve(BOT, .025 + u * .25) - .001 + .012 * u * u, 0],
+       u => Math.max(.003, (.008 + .02 * u) * Math.pow(Math.sin(Math.PI * (.04 + .93 * u)), .45)), Z, [1, 0, 0]);
+  /* short paddle flippers */
+  for (const side of [-1, 1]) surface(out, 12, 14, (u, v) => {
+    const a = v * 6.28318, chord = .030 * Math.pow(Math.sin(Math.PI * (.12 + .86 * u)), .7);
+    return [.17 - u * .055 + Math.cos(a) * chord, -.078 - u * .052 + Math.sin(a) * .006 * (1 - u * .5), side * (.082 + u * .065)];
+  }, Z, [2, 0, 0]);
+  /* broad horizontal flukes with a centre notch */
+  surface(out, 48, 14, (u, v) => {
+    const a = u * 2 - 1, b = Math.abs(a), ang = v * 6.28318;
+    const lead = -.438 - .112 * Math.pow(b, 1.55), trail = -.524 - .031 * smooth(0, .22, b) + .003 * Math.sin(b * 40) * b;
+    const c = (1 - Math.cos(ang)) / 2;
+    return [lead + (trail - lead) * c, Math.sin(ang) * .011 * (1 - b * .85), a * .175];
+  }, Z, [2, 0, 0]);
+  return mesh(out);
+}
+const whaleMesh = buildWhale();
+
+/* ---------- fish: length 1, nose +x ---------- */
+function buildFish(height, width, tailSpread, dorsal, fork) {
+  const out = [], Z = [0, 0, 0];
+  const prof = x => {                      /* x from -.34 (tail stock) to .5 (snout) */
+    const t = (x + .34) / .84;
+    return Math.max(0, .16 * (1 - t) + Math.pow(Math.sin(Math.PI * clamp(t * .92 + .04, 0, 1)), .75) * (.95 * smooth(0, .35, t) + .05));
+  };
+  surface(out, 26, 18, (u, v) => {
+    const x = .5 - u * .84, a = v * 6.28318, k = u === 0 ? .08 : prof(x);
+    return [x, Math.cos(a) * height * .5 * k, Math.sin(a) * width * .5 * k];
+  }, Z, [0, 0, 0]);
+  surface(out, 8, 6, (u, v) => {           /* tail fin */
+    const b = v * 2 - 1;
+    return [-.32 - u * (.2 - fork * (1 - Math.abs(b)) * .1), b * (.04 + u * tailSpread), .002 * Math.sin(b * 9)];
+  }, Z, [1, 0, 0]);
+  for (const [sg, len, from, to] of [[1, dorsal, .2, -.22], [-1, dorsal * .75, -.04, -.26]]) surface(out, 12, 2, (u, v) => {
+    const x = from + (to - from) * u, base = height * .5 * prof(x) * .9;
+    return [x - v * .07, sg * (base + v * len * Math.pow(Math.sin(Math.PI * (.08 + .84 * u)), .6)), 0];
+  }, Z, [1, 0, 0]);
+  for (const side of [-1, 1]) surface(out, 6, 4, (u, v) => {      /* pectoral fins */
+    return [.16 - u * .13, -height * .06 + (v - .5) * u * .14 - u * .04, side * (width * .45 + u * .07)];
+  }, Z, [2, 0, 0]);
+  return mesh(out);
+}
+const fishMeshes = [
+  buildFish(.62, .15, .17, .10, .2),   /* tang */
+  buildFish(.26, .14, .17, .05, 1),    /* fusilier */
+  buildFish(.34, .15, .18, .09, 1),    /* anthias */
+  buildFish(.42, .22, .14, .09, -.3),  /* clownfish */
+  buildFish(.60, .13, .13, .12, 0),    /* butterflyfish */
+  buildFish(.22, .11, .13, .045, 1),   /* sardine */
+];
+
+/* ---------- sea floor ---------- */
+const MOUNDS = [[-6.2, 8.2, 3.3, 2.8], [5.6, 8.0, 2.5, 2.7], [0, 6.8, 1.3, 2.2], [-13, 0, 4.2, 4.5], [13, 1, 4.6, 4.5],
+                [-6, -9, 2.6, 4], [8, -12, 3.6, 5], [-19, -14, 5.5, 6], [20, -13, 5, 6], [1, -20, 3, 6]];
+const vnoise = (x, z) => Math.sin(x * .71 + Math.sin(z * .53) * 2) * Math.cos(z * .67 + Math.sin(x * .39) * 2);
+function ground(x, z) {
+  let h = -7 + vnoise(x, z) * .35 + vnoise(x * 2.7 + 4, z * 2.3) * .14;
+  for (const [mx, mz, mh, r] of MOUNDS) {
+    const d = ((x - mx) ** 2 + (z - mz) ** 2) / (r * r);
+    h += mh * Math.exp(-d * d * .9 - d * .25) * (1 + .12 * vnoise(x * 2.2, z * 2.2));
+  }
+  return h;
+}
+
+/* ---------- corals, sponges, plants ---------- */
+const CORAL = [[.80,.30,.24], [.86,.52,.16], [.52,.32,.64], [.80,.68,.38], [.82,.24,.42], [.28,.55,.46], [.92,.62,.55]];
+const pick = () => CORAL[Math.floor(rnd() * CORAL.length)];
+function branching(out, base, dir, len, rad, depth, col, ph) {
+  const bend = [rr(-.25, .25), rr(-.05, .15), rr(-.25, .25)];
+  const at = u => add(base, add(mulS(dir, u * len), mulS(bend, u * u * len)));
+  const tip = depth <= 1;
+  tube(out, 3, 6, at, u => rad * (1 - u * .35) * (tip && u > .99 ? .25 : 1),
+       u => tip ? add(col, mulS(sub([1, .93, .82], col), u * u * .7)) : col, [0, 1, ph]);
+  if (tip) return;
+  const kids = rnd() < .4 ? 3 : 2;
+  for (let i = 0; i < kids; i++) {
+    const d = norm(add(mulS(dir, .8), [rr(-.9, .9), rr(-.1, .8), rr(-.9, .9)]));
+    branching(out, at(i === 2 ? .55 : .98), d, len * rr(.68, .84), rad * .64, depth - 1, col, ph);
+  }
+}
+function seaFan(out, base, height, col, ph, yaw) {
+  const ax = [Math.cos(yaw), 0, Math.sin(yaw)];
+  const grow = (p, ang, len, depth) => {
+    const d = add(mulS(ax, Math.sin(ang)), [0, Math.cos(ang), 0]), q = add(p, mulS(d, len));
+    const w = y => clamp((y - base[1]) / height, 0, 1) * .55;
+    tube(out, 1, 4, u => add(p, mulS(d, len * u)), () => .010 + depth * .008, col, u => [w(p[1] + (q[1] - p[1]) * u), 3, ph]);
+    if (depth > 0) for (const s of [-1, 1]) grow(q, ang * .75 + s * rr(.22, .55), len * rr(.72, .86), depth - 1);
+  };
+  grow(base, 0, height * .28, 6);
+}
+function brain(out, c, r, col) {
+  ball(out, c, r, r * .78, r * .94, col, [0, 2, 0], 20, 30, (u, v) => 1 + .05 * Math.sin(u * 9) * Math.sin(v * 31));
+}
+function tableCoral(out, base, r, h, col) {
+  tube(out, 4, 8, u => add(base, [0, u * h, 0]), u => r * (.22 - .1 * u + .12 * u * u), col, [0, 1, 0]);
+  for (const lift of [0, .09]) surface(out, 7, 40, (u, v) => {
+    const a = v * 6.28318, rad = u * r * (1 + .14 * Math.sin(a * 5 + base[0]) + .07 * Math.sin(a * 13));
+    return [base[0] + Math.cos(a) * rad, base[1] + h + u * u * .22 + lift * (1 - u) + .03 * Math.sin(a * 23 + u * 17) * u, base[2] + Math.sin(a) * rad];
+  }, u => add(col, mulS(sub([.98, .92, .8], col), smooth(.8, 1, u) * .6)), [0, 1, 0]);
+}
+function sponge(out, base, col) {
+  const n = 3 + Math.floor(rnd() * 3);
+  for (let k = 0; k < n; k++) {
+    const h = rr(.6, 1.6), r = rr(.11, .2), lx = rr(-.35, .35), lz = rr(-.35, .35), o = add(base, [rr(-.3, .3), -.05, rr(-.3, .3)]);
+    surface(out, 14, 14, (u, v) => {
+      const a = v * 6.28318, out_ = u < .85, t = out_ ? u / .85 : 1 - (u - .85) / .15 * .35;
+      const rad = r * (.65 + .45 * t + .08 * Math.sin(t * 17 + a * 3)) * (out_ ? 1 : .68);
+      return [o[0] + lx * t * t + Math.cos(a) * rad, o[1] + h * t, o[2] + lz * t * t + Math.sin(a) * rad];
+    }, u => u > .87 ? mulS(col, .35) : col, [0, 1, 0]);
+  }
+}
+function blade(out, base, h, w, col, ph, sway) {
+  const yaw = rr(0, 6.28), lean = rr(-.35, .35);
+  surface(out, 10, 2, (u, v) => {
+    const s = (v - .5) * w * Math.pow(1 - u * .8, .7);
+    return [base[0] + Math.cos(yaw) * s + lean * u * u, base[1] + u * h, base[2] + Math.sin(yaw) * s + Math.sin(u * 7 + ph) * .07];
+  }, u => mulS(col, .6 + u * .7), u => [u * u * sway, 3, ph]);
+}
+function anemone(out, c, r, col) {
+  ball(out, c, r, r * .6, r, mulS(col, .45), [0, 1, 0], 8, 16);
+  for (let i = 0; i < 90; i++) {
+    const a = i * 2.39996, q = Math.sqrt((i + .5) / 90), len = rr(.35, .6), ph = rr(0, 6);
+    const b = add(c, [Math.cos(a) * q * r * .85, r * .45 * (1 - q * q), Math.sin(a) * q * r * .85]);
+    const d = norm([Math.cos(a) * q * 1.1, 1, Math.sin(a) * q * 1.1]);
+    tube(out, 5, 5, u => add(b, add(mulS(d, u * len), [0, -u * u * len * .25 * q, 0])), u => u > .99 ? .012 : .035 - u * .012,
+         u => u > .7 ? add(col, [.25, .25, .2]) : col, u => [u * u * .55, 1, ph]);
+  }
+}
+function rock(out, c, rx, ry, rz, col) {
+  const k = rr(0, 9);
+  ball(out, c, rx, ry, rz, col, [0, 4, 0], 18, 26, (u, v) =>
+    1 + .16 * Math.sin(u * 7 + k) * Math.sin(v * 6.28318 * 3 + k) + .08 * Math.sin(u * 17) * Math.sin(v * 6.28318 * 7 + k));
+}
+
+const PERCH = {c: [4.5, -4.55, 8.7], r: [2.0, 1.15, 1.6]};
+const ANEMONE = [-.3, ground(-.3, 8.4) + .25, 8.4];
+const HORSES = [[-4.5, -2.75, 9.6, 1.35, [.95, .68, .10]], [-3.2, -3.35, 9.3, 1.05, [.88, .34, .10]], [-5.9, -2.45, 8.9, 1.15, [.80, .56, .30]]];
+
+function buildReef() {
+  const out = [], sand = [.46, .42, .30];
+  surface(out, 200, 170, (u, v) => { const x = -45 + u * 90, z = 42 - v * 86; return [x, ground(x, z), z]; }, sand, [0, 0, 0]);
+  rock(out, PERCH.c, PERCH.r[0] * .94, PERCH.r[1] * .9, PERCH.r[2] * .94, [.20, .19, .20]);
+  anemone(out, ANEMONE, .7, [.62, .30, .52]);
+  const clear = (x, z) => Math.hypot(x - PERCH.c[0], z - PERCH.c[2]) < 2.3 || Math.hypot(x + .3, z - 8.4) < 1.2 ||
+                          (x > -7 && x < -2.2 && z > 8.3);
+  const place = (n, fn) => {
+    for (let done = 0, tries = 0; done < n && tries < 4000; tries++) {
+      let x, z;
+      if (rnd() < .72) { const m = MOUNDS[Math.floor(rnd() * MOUNDS.length)]; const a = rr(0, 6.28), d = Math.sqrt(rnd()) * m[3]; x = m[0] + Math.cos(a) * d; z = m[1] + Math.sin(a) * d; }
+      else { x = rr(-22, 22); z = rr(-18, 10); }
+      if (z > 11.5 || clear(x, z)) continue;
+      fn([x, ground(x, z) - .08, z], z > 4 ? 1 : 1.25); done++;
+    }
+  };
+  place(34, (p, s) => rock(out, add(p, [0, .05, 0]), rr(.35, 1.0) * s, rr(.25, .65) * s, rr(.35, .9) * s, [.22, .20, .21]));
+  place(52, (p, s) => { const c = pick(); for (let k = 0; k < 3; k++) branching(out, p, norm([rr(-.8, .8), 1, rr(-.8, .8)]), rr(.28, .5) * s, .135 * s, 4, c, rr(0, 6)); });
+  place(30, (p, s) => brain(out, add(p, [0, .15, 0]), rr(.3, .72) * s, [[.62, .55, .24], [.40, .52, .30], [.66, .38, .34]][Math.floor(rnd() * 3)]));
+  place(18, (p, s) => tableCoral(out, p, rr(.6, 1.15) * s, rr(.5, .9) * s, pick()));
+  place(24, (p, s) => sponge(out, p, [[.88, .60, .10], [.55, .24, .62], [.82, .34, .14]][Math.floor(rnd() * 3)]));
+  place(30, (p, s) => seaFan(out, p, rr(1.2, 2.2) * s, pick(), rr(0, 6), rr(-.5, .5)));
+  place(90, (p, s) => { const c = rnd() < .75 ? [.16, .40, .18] : [.45, .34, .10];
+    for (let k = 0; k < 6; k++) blade(out, add(p, [rr(-.3, .3), 0, rr(-.3, .3)]), rr(.6, 1.6) * s, .11, c, rr(0, 6), .9); });
+  /* small colourful growths so little bare sand shows */
+  place(170, (p, s) => { const c = pick();
+    for (let k = 0; k < 4; k++) { const x = p[0] + rr(-.45, .45), z = p[2] + rr(-.45, .45), r = rr(.07, .17) * s;
+      ball(out, [x, ground(x, z) + r * .2, z], r, r * rr(.5, 1.1), r, c, [0, 1, 0], 5, 8, (u, v) => 1 + .22 * Math.sin(u * 14) * Math.sin(v * 31)); } });
+  for (let k = 0; k < 26; k++) {                                   /* life crusted on the octopus rock */
+    const a = rr(0, 6.28), d = rr(.72, .98), x = PERCH.c[0] + Math.cos(a) * PERCH.r[0] * d, z = PERCH.c[2] + Math.sin(a) * PERCH.r[2] * d;
+    const y = PERCH.c[1] + PERCH.r[1] * .9 * Math.sqrt(Math.max(0, 1 - d * d)), r = rr(.08, .19);
+    ball(out, [x, y, z], r, r * .7, r, pick(), [0, 1, 0], 6, 9, (u, v) => 1 + .25 * Math.sin(u * 13) * Math.sin(v * 37));
+  }
+  for (const s of [-1, 1]) for (let k = 0; k < 16; k++) {        /* tall kelp framing the view */
+    const x = s * rr(11, 19), z = rr(-9, 4);
+    for (let j = 0; j < 3; j++) blade(out, [x + rr(-.4, .4), ground(x, z), z + rr(-.4, .4)], rr(3, 7), .34, [.20, .34, .08], rr(0, 6), 2.4);
+  }
+  /* a stalk of sea grass for every seahorse to hold with its tail */
+  for (const h of HORSES) {
+    const x = h[0] + .12 * h[3], z = h[2], g = ground(x, z) - .1;
+    tube(out, 14, 6, u => [x + Math.sin(u * 5) * .08, g + u * (h[1] - g + .2), z], u => .045 - u * .025, [.24, .46, .18], u => [u * u * .12, 3, 1]);
+    for (let j = 0; j < 7; j++) blade(out, [x + rr(-.5, .5), g, z + rr(-.6, .1)], rr(.7, 1.8), .1, [.18, .42, .18], rr(0, 6), .7);
+  }
+  return mesh(out);
+}
+const reefMesh = buildReef();
+
+/* ---------- seahorse ---------- */
+const SPINE = [[.50,.70],[.36,.74],[.20,.80],[.06,.80],[-.03,.68],[.03,.53],[.12,.38],[.12,.22],[.04,.06],[-.04,-.10],[-.03,-.27],[.08,-.38],[.21,-.34],[.22,-.22],[.14,-.19],[.11,-.25]];
+const GIRTH = [.034,.030,.082,.105,.066,.082,.118,.112,.074,.050,.039,.030,.023,.017,.012,.008];
+function catmull(tab, u) {
+  const n = tab.length - 1, i = Math.min(n - 1, Math.floor(u * n)), t = u * n - i, g = j => tab[clamp(j, 0, n)];
+  const f = (a, b, c, d) => .5 * (2*b + (c-a)*t + (2*a-5*b+4*c-d)*t*t + (3*b-a-3*c+d)*t*t*t);
+  return Array.isArray(tab[0]) ? [f(g(i-1)[0], g(i)[0], g(i+1)[0], g(i+2)[0]), f(g(i-1)[1], g(i)[1], g(i+1)[1], g(i+2)[1]), 0]
+                               : f(g(i-1), g(i), g(i+1), g(i+2));
+}
+function buildSeahorse(col) {
+  const out = [], fin = [];
+  const ridge = (u, a) => u < .16 ? 1 : 1 + .16 * Math.pow(Math.abs(Math.sin(u * 105)), 6) * (.4 + Math.pow(Math.abs(Math.sin(a * 2)), 4)) + .05 * Math.sin(u * 105);
+  tube(out, 150, 20, u => catmull(SPINE, u), u => Math.max(.006, catmull(GIRTH, u)), u => u > .2 && u < .5 ? add(col, [.06, .05, .02]) : col, [0, 5, 0], ridge);
+  ball(out, [.50, .70, 0], .022, .04, .034, col, [0, 5, 0]);                       /* mouth */
+  for (const [x, y, h] of [[.10, .87, .10], [.04, .88, .15], [-.02, .85, .09], [-.06, .74, .08], [-.04, .48, .06]])
+    tube(out, 5, 6, u => [x - u * u * .05, y + u * h, 0], u => .028 * (1 - u) + .004, add(col, [.05, .03, 0]), [0, 5, 0]);
+  for (const s of [-1, 1]) {
+    ball(out, [.15, .815, s * .084], .040, .040, .024, [.90, .75, .35], [0, 8, 0]);
+    ball(out, [.158, .815, s * .104], .021, .021, .010, [.015, .01, .01], [0, 8, 0]);
+  }
+  surface(fin, 16, 5, (u, v) => {                                               /* rippling back fin */
+    const y = .50 - u * .26, x = catmull(SPINE, .355 + u * .12)[0] - .075;
+    return [x - v * .13 * Math.sin(Math.PI * (.1 + .8 * u)), y, 0];
+  }, (u, v) => add(col, [.14, .12, .06]), (u, v) => [v, 5, 0]);
+  return {body: mesh(out), fin: mesh(fin)};
+}
+const horses = HORSES.map(h => Object.assign(buildSeahorse(h[4]), {pos: [h[0], h[1], h[2]], s: h[3], ph: rr(0, 6)}));
+
+/* ---------- octopus (arms rebuilt every frame so they can curl) ---------- */
+const OCT = [4.45, -3.05, 8.95], SKIN = [.66, .22, .14];
+function perchTop(x, z) {
+  const q = 1 - ((x - PERCH.c[0]) / PERCH.r[0]) ** 2 - ((z - PERCH.c[2]) / PERCH.r[2]) ** 2;
+  return q > 0 ? PERCH.c[1] + PERCH.r[1] * Math.sqrt(q) : ground(x, z);
+}
+const headData = [];
+(() => {
+  const warts = (u, v) => 1 + .045 * Math.sin(u * 23) * Math.sin(v * 6.28318 * 11) + .025 * Math.sin(u * 47) * Math.sin(v * 6.28318 * 19);
+  surface(headData, 34, 40, (u, v) => {                                          /* sagging sac of a mantle */
+    const ph = u * Math.PI, a = v * 6.28318, k = warts(u, v);
+    const y = Math.cos(ph), r = Math.sin(ph) * (.78 + .22 * y);
+    return [OCT[0] + r * Math.cos(a) * .52 * k + .22 * Math.max(y, 0), OCT[1] + .42 + y * .66 * k, OCT[2] + r * Math.sin(a) * .50 * k - .42 * Math.max(y, 0) - .1];
+  }, SKIN, [0, 6, 0]);
+  ball(headData, [OCT[0], OCT[1] - .05, OCT[2] + .08], .45, .34, .42, SKIN, [0, 6, 0], 18, 24, warts);
+  for (const s of [-1, 1]) {
+    ball(headData, [OCT[0] + s * .30, OCT[1] + .14, OCT[2] + .28], .18, .17, .17, SKIN, [0, 6, 0], 12, 18);
+    ball(headData, [OCT[0] + s * .33, OCT[1] + .17, OCT[2] + .41], .105, .095, .065, [.92, .68, .20], [0, 8, 0], 12, 18);
+    ball(headData, [OCT[0] + s * .335, OCT[1] + .17, OCT[2] + .475], .070, .022, .016, [.01, .01, .01], [0, 8, 0]);
+    tube(headData, 8, 8, u => [OCT[0] + s * (.18 + u * .28), OCT[1] + .26 + Math.sin(u * Math.PI) * .05, OCT[2] + .38], u => .045 * Math.sin(Math.PI * (.1 + .8 * u)), SKIN, [0, 6, 0]);
+  }
+})();
+const octoHead = mesh(headData);
+const octoArms = {b: gl.createBuffer(), n: 0};
+const ARM_ANGLES = [.25, 1.05, 1.9, 2.75, 3.55, 4.35, 5.1, 5.85];
+function buildArms(t) {
+  const out = [], N = 30;
+  ARM_ANGLES.forEach((ang, i) => {
+    const len = 2.0 + (i % 3) * .28, pts = [];
+    let p = [OCT[0] + Math.cos(ang) * .26, OCT[1] - .18, OCT[2] + .08 + Math.sin(ang) * .26];
+    const lift = i === 1 ? 1 : 0;                                  /* one arm waves in the water */
+    for (let k = 0; k <= N; k++) {
+      const u = k / N, rad = .165 * Math.pow(1 - u, .85) + .014;
+      const yaw = ang + Math.sin(u * 4.5 - t * .9 + i * 2.1) * .55 * u + (i % 2 ? 1 : -1) * u * u * 1.7;
+      let pitch = -.75 + .75 * u + Math.sin(u * 6 - t * 1.3 + i) * .18 * u + Math.pow(u, 3) * 3.4 * (.55 + .45 * Math.sin(t * .5 + i * 1.3));
+      if (lift) pitch += Math.sin(Math.PI * Math.min(1, u * 1.2)) * (1.25 + .3 * Math.sin(t * .8));
+      if (k) p = add(p, mulS([Math.cos(yaw) * Math.cos(pitch), Math.sin(pitch), Math.sin(yaw) * Math.cos(pitch)], len / N));
+      p[1] = Math.max(p[1], perchTop(p[0], p[2]) + rad * .8);
+      pts.push({p: p.slice(), rad, u});
+    }
+    pts.forEach((q, k) => {
+      const T = norm(sub(pts[Math.min(N, k + 1)].p, pts[Math.max(0, k - 1)].p));
+      q.top = norm(sub([0, 1, .35], mulS(T, dot([0, 1, .35], T))));
+      q.side = cross(T, q.top);
+    });
+    surface(out, N, 12, (u, v) => {
+      const q = pts[Math.round(u * N)], a = v * 6.28318;
+      return add(q.p, add(mulS(q.top, Math.cos(a) * q.rad), mulS(q.side, Math.sin(a) * q.rad)));
+    }, (u, v) => {
+      const under = smooth(.35, .85, -Math.cos(v * 6.28318));
+      return add(SKIN, mulS(sub([.90, .66, .55], SKIN), under));
+    }, [0, 6, 0]);
+    for (let k = 2; k < N - 4; k++) for (const s of [-1, 1]) {      /* two rows of suckers */
+      const q = pts[k], a = Math.PI + s * .62, r = q.rad * .34;
+      const c = add(q.p, add(mulS(q.top, Math.cos(a) * q.rad * .98), mulS(q.side, Math.sin(a) * q.rad * .98)));
+      ball(out, c, r, r, r, [.96, .80, .72], [0, 7, 0], 2, 5);
+    }
+  });
+  gl.bindBuffer(gl.ARRAY_BUFFER, octoArms.b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(out), gl.DYNAMIC_DRAW);
+  octoArms.n = out.length / 12;
+}
+
+/* ====================================================================== actors */
+const PHI = [.05, -.20];                        /* pod heading (x, z): mostly rightwards, a touch towards us */
+const WHALES = [
+  {at: [ .4,  .5,  -.6], len: 8.6,  skin: [.155, .185, .215], seed: 1.0, amp: .17, ph: 0},     /* the mother */
+  {at: [-10.5, 4.3, -9],  len: 10.5, skin: [.125, .150, .180], seed: 4.2, amp: .16, ph: 1.9},
+  {at: [  7.5, 5.0, -12], len: 9.5,  skin: [.165, .180, .195], seed: 7.7, amp: .18, ph: 3.4},
+  {at: [ 13.0, -.6, -8],  len: 8.0,  skin: [.135, .160, .190], seed: 2.9, amp: .17, ph: 4.6},
+  {at: [ -9.0, -1.0, -15], len: 9.0, skin: [.150, .170, .200], seed: 9.3, amp: .18, ph: 5.5},
+];
+function whalePos(w, t) {
+  return [w.at[0] + Math.sin(t * .11 + w.ph) * 1.1, w.at[1] + Math.sin(t * .27 + w.ph * 2) * .38, w.at[2] + Math.cos(t * .09 + w.ph) * .7];
+}
+/* the calf's loop right around her mother: in front, past the head, behind, past the tail */
+function calfPos(t) {
+  const m = whalePos(WHALES[0], t), a = t * .42;
+  return [m[0] + Math.cos(a) * 6.2, m[1] + .3 - Math.sin(a) * 1.9, m[2] + Math.sin(a) * 3.3];
+}
+
+const schools = [];
+function school(kind, n, size, spread, path, speed) {
+  const fish = [];
+  for (let i = 0; i < n; i++) fish.push({o: [rr(-1, 1) * spread[0], rr(-1, 1) * spread[1], rr(-1, 1) * spread[2]], s: size * rr(.8, 1.2), ph: rr(0, 6.28), k: rr(.7, 1.3)});
+  schools.push({kind, fish, path, speed});
+}
+const orbit = (c, rx, ry, rz, w, p = 0) => t => [c[0] + Math.sin(t * w + p) * rx, c[1] + Math.sin(t * w * 2 + p) * ry, c[2] + Math.cos(t * w + p) * rz];
+school(1, 70, .62, [2.4, 1.1, 1.6], orbit([-7, 3.0, -1], 6, .7, 4, .11), 7);
+school(1, 45, .58, [2.0, .9, 1.4], orbit([9, -2.0, -1], 4.5, .6, 4, -.13, 2), 7);
+school(5, 90, .5, [3.2, 1.4, 2], orbit([4, 2.5, -15], 11, 1.5, 3, .08, 4), 9);
+school(2, 40, .42, [2.2, .8, 1.2], orbit([-6.2, -2.4, 6.5], 1.5, .3, 1.2, .25), 6);
+school(2, 30, .40, [1.8, .7, 1.0], orbit([7.2, -3.2, 5.8], 1.2, .3, 1.0, -.28, 1), 6);
+school(0, 9, .72, [2.6, .7, 1.4], orbit([1.8, -3.7, 5.0], 3.8, .35, 1.8, .14, 1), 5);
+school(4, 6, .78, [1.3, .5, .8], orbit([-2.2, -2.9, 6.6], 2.6, .3, 1.4, -.17, 3), 5);
+school(3, 5, .50, [.55, .22, .4], orbit([ANEMONE[0], ANEMONE[1] + .85, ANEMONE[2]], .45, .15, .35, .7), 8);
+
+/* ---------- particles ---------- */
+function points(list) {
+  const out = [];
+  for (const p of list) out.push(p[0], p[1], p[2], rnd(), p[3] || 0, 0, 0, 0, 0, 0, 0, 0);
+  return mesh(out);
+}
+const snow = points(Array.from({length: 900}, () => [rr(-22, 22), rr(-7, 10), rr(-14, 14)]));
+const bubbles = points([[-7.5, 7.5], [8, 6], [2.5, 3], [-2, -4], [11, -2]].flatMap(([x, z]) =>
+  Array.from({length: 22}, () => [x + rr(-.15, .15), ground(x, z), z + rr(-.15, .15)])));
+const TRAIL = 70, trailData = new Float32Array(TRAIL * 12), trail = {b: gl.createBuffer(), n: TRAIL};
+const screenQuad = mesh([[-1,-1], [1,-1], [-1,1], [1,-1], [1,1], [-1,1]].flatMap(([x, y]) => [x, y, 0, 0,0,0, 0,0,0, 0,0,0]));
+
+/* ====================================================================== camera & input */
+const VIEWS = [
+  t => ({at: [0, .2, 0], dist: 18.5, pitch: -.04}),
+  t => ({at: whalePos(WHALES[0], t), dist: 11.5, pitch: .06}),
+  t => ({at: [-.2, -3.3, 8.6], dist: 8.2, pitch: .10}),
+];
+let frames = 0, view = 0, yaw = 0, tilt = 0, zoom = 1, pinch = 0;
+const cam = {at: [0, .2, 0], dist: 18.5, pitch: -.04};
+const ptr = new Map();
+cv.addEventListener('pointerdown', e => { ptr.set(e.pointerId, [e.clientX, e.clientY]); cv.setPointerCapture(e.pointerId); pinch = 0; });
+const up = e => { ptr.delete(e.pointerId); pinch = 0; };
+cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+cv.addEventListener('pointermove', e => {
+  const p = ptr.get(e.pointerId); if (!p) return;
+  const dx = e.clientX - p[0], dy = e.clientY - p[1];
+  ptr.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ptr.size === 1) { yaw = clamp(yaw - dx * .004, -.75, .75); tilt = clamp(tilt + dy * .003, -.15, .45); }
+  else {
+    const [a, b] = [...ptr.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (pinch) zoom = clamp(zoom * pinch / d, .45, 1.45);
+    pinch = d;
+  }
+});
+cv.addEventListener('wheel', e => { e.preventDefault(); zoom = clamp(zoom * Math.exp(e.deltaY * .001), .45, 1.45); }, {passive: false});
+document.querySelectorAll('[data-v]').forEach(b => b.onclick = () => {
+  view = +b.dataset.v; yaw = tilt = 0; zoom = 1;
+  document.querySelectorAll('[data-v]').forEach(o => o.setAttribute('aria-pressed', o === b));
+});
+
+/* ====================================================================== frame */
+function use(pr, eye, t, vp) {
+  gl.useProgram(pr.p);
+  if (pr.u.uEye) gl.uniform3fv(pr.u.uEye, eye);
+  if (pr.u.uTime) gl.uniform1f(pr.u.uTime, t);
+  if (pr.u.uVP) gl.uniformMatrix4fv(pr.u.uVP, false, vp);
+}
+function drawWhale(pos, fwd, len, roll, skin, sd, young, phase, amp, turn) {
+  gl.uniformMatrix4fv(Whale.u.uM, false, frameAt(pos, fwd, len, roll));
+  gl.uniform3fv(Whale.u.uSkin, skin);
+  gl.uniform1f(Whale.u.uSeed, sd); gl.uniform1f(Whale.u.uYoung, young);
+  gl.uniform1f(Whale.u.uPhase, phase); gl.uniform1f(Whale.u.uAmp, amp); gl.uniform1f(Whale.u.uTurn, turn);
+  draw(whaleMesh);
+}
+
+function frame(ms) {
+  const t = ms / 1000;
+  const dpr = Math.min(2, devicePixelRatio || 1);
+  const w = Math.round(cv.clientWidth * dpr), h = Math.round(cv.clientHeight * dpr);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  gl.viewport(0, 0, w, h);
+  const aspect = w / h;
+
+  const goal = VIEWS[view](t);
+  for (let i = 0; i < 3; i++) cam.at[i] += (goal.at[i] - cam.at[i]) * .05;
+  cam.dist += (goal.dist - cam.dist) * .05; cam.pitch += (goal.pitch - cam.pitch) * .05;
+  const dist = cam.dist * zoom * Math.max(1, Math.pow(1.35 / aspect, .6));
+  const a = yaw + Math.sin(t * .09) * .06, p = cam.pitch + tilt;
+  const eye = add(cam.at, [Math.sin(a) * Math.cos(p) * dist, Math.sin(p) * dist, Math.cos(a) * Math.cos(p) * dist]);
+  eye[1] = Math.max(eye[1], ground(eye[0], eye[2]) + .8);
+  const F = norm(sub(cam.at, eye)), R = norm(cross(F, [0, 1, 0])), U = cross(R, F);
+  const lensY = Math.tan(.47), lensX = lensY * aspect, near = .4, far = 160;
+  const viewM = new Float32Array([R[0],U[0],-F[0],0, R[1],U[1],-F[1],0, R[2],U[2],-F[2],0, -dot(R,eye), -dot(U,eye), dot(F,eye), 1]);
+  const proj = new Float32Array([1/lensX,0,0,0, 0,1/lensY,0,0, 0,0,(far+near)/(near-far),-1, 0,0,2*far*near/(near-far),0]);
+  const vp = mm(proj, viewM);
+
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.depthMask(true);
+  use(Bg, eye, t, vp);
+  gl.uniform3fv(Bg.u.uR, R); gl.uniform3fv(Bg.u.uU, U); gl.uniform3fv(Bg.u.uF, F); gl.uniform2f(Bg.u.uLens, lensX, lensY);
+  draw(screenQuad);
+  gl.enable(gl.DEPTH_TEST); gl.clear(gl.DEPTH_BUFFER_BIT);
+
+  use(Reef, eye, t, vp);
+  gl.uniformMatrix4fv(Reef.u.uM, false, IDENT); gl.uniform1f(Reef.u.uFlutter, 0);
+  draw(reefMesh);
+  draw(octoHead);
+  if (frames++ % 2 === 0) buildArms(t);          /* every other frame is smooth enough and saves time */
+  draw(octoArms);
+  for (const s of horses) {
+    const bob = Math.sin(t * 1.3 + s.ph) * .05, rock_ = Math.sin(t * .9 + s.ph) * .06, c = Math.cos(rock_), sn = Math.sin(rock_);
+    const M = new Float32Array([c*s.s, sn*s.s, 0, 0, -sn*s.s, c*s.s, 0, 0, 0, 0, s.s, 0, s.pos[0], s.pos[1] + bob, s.pos[2], 1]);
+    gl.uniformMatrix4fv(Reef.u.uM, false, M);
+    draw(s.body);
+    gl.uniform1f(Reef.u.uFlutter, 1); draw(s.fin); gl.uniform1f(Reef.u.uFlutter, 0);
+  }
+
+  use(Whale, eye, t, vp);
+  for (const wh of WHALES) {
+    const pos = whalePos(wh, t);
+    drawWhale(pos, [1, Math.cos(t * .27 + wh.ph * 2) * .035 + PHI[0] * .3, -PHI[1] + Math.cos(t * .11 + wh.ph) * .04],
+              wh.len, Math.sin(t * .2 + wh.ph) * .05, wh.skin, wh.seed, 0, t * 1.55 + wh.ph, wh.amp, 0);
+  }
+  const cp = calfPos(t), cf = sub(calfPos(t + .15), calfPos(t - .15));
+  drawWhale(cp, cf, 3.1, -.22 + Math.sin(t * .8) * .12, [.34, .39, .43], 5.5, 1, t * 3.4, .26, -.09);
+
+  use(Fish, eye, t, vp);
+  for (const sc of schools) {
+    gl.uniform1f(Fish.u.uKind, sc.kind);
+    const c = sc.path(t), d = norm(sub(sc.path(t + .2), sc.path(t - .2)));
+    for (const f of sc.fish) {
+      const wob = [Math.sin(t * .7 * f.k + f.ph) * .3, Math.sin(t * .9 * f.k + f.ph * 2) * .14, Math.cos(t * .6 * f.k + f.ph) * .3];
+      const pos = add(c, add(f.o, wob));
+      const head = add(d, [Math.cos(t * .7 * f.k + f.ph) * .18, Math.cos(t * .9 * f.k + f.ph * 2) * .09, -Math.sin(t * .6 * f.k + f.ph) * .16]);
+      gl.uniformMatrix4fv(Fish.u.uM, false, frameAt(pos, head, f.s));
+      gl.uniform1f(Fish.u.uPhase, t * sc.speed * f.k + f.ph);
+      draw(fishMeshes[sc.kind]);
+    }
+  }
+
+  /* light beams, drifting specks and bubbles */
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
+  use(Rays, eye, t, vp);
+  gl.uniform1f(Rays.u.uAspect, aspect); gl.uniform1f(Rays.u.uYaw, a);
+  draw(screenQuad);
+
+  gl.enable(gl.DEPTH_TEST); gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+  use(Dots, eye, t, vp);
+  gl.uniform1f(Dots.u.uPx, h * 1.0);
+  gl.uniform1f(Dots.u.uMode, 0); draw(snow, gl.POINTS);
+  gl.uniform1f(Dots.u.uMode, 1); draw(bubbles, gl.POINTS);
+  for (let i = 0; i < TRAIL; i++) {                    /* bubbles that trace the calf's loop */
+    const back = i * .085 + (t % .085), q = calfPos(t - back - .25), k = (i * .618) % 1;
+    trailData.set([q[0] + Math.sin(i * 7.3 + t) * .2, q[1] + back * .12 + Math.cos(i * 4.1) * .2, q[2] + Math.sin(i * 2.7) * .2, k, .7 * (1 - i / TRAIL)], i * 12);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, trail.b); gl.bufferData(gl.ARRAY_BUFFER, trailData, gl.DYNAMIC_DRAW);
+  gl.uniform1f(Dots.u.uMode, 2); draw(trail, gl.POINTS);
+  gl.depthMask(true);
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

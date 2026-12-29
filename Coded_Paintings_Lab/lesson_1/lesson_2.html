@@ -1,0 +1,23 @@
+<canvas id="c" width="700" height="350" style="background:#12324A"></canvas>
+<script>
+const g = document.getElementById('c').getContext('2d');
+
+const L = 250, W = 60;   // length, half-width
+const E0 = 1.0;          // starting angle: 0 = flat, 1.5 = upright
+const CURL = 1.0;        // bend along the length (don't use 0)
+
+g.fillStyle = '#BFE3F7';
+for (let i = 0; i <= 22; i++) {
+  const u = i / 22;
+  const th = E0 + CURL * u;
+  const r = L * (Math.sin(th) - Math.sin(E0)) / CURL;   // outward
+  const y = L * (Math.cos(E0) - Math.cos(th)) / CURL;   // upward
+  const w = W * Math.pow(Math.max(0, Math.sin(Math.PI * (0.11 + 0.89 * u))), 0.9);
+
+  g.beginPath(); g.arc(400 + r, 300 - y, 3, 0, 7); g.fill();     // side view (right)
+
+  for (let j = -6; j <= 6; j++) {                                // outline, unbent (left)
+    g.beginPath(); g.arc(180 + (j / 6) * w, 300 - u * L, 2, 0, 7); g.fill();
+  }
+}
+</script>

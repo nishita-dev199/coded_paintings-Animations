@@ -1,0 +1,1077 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mother Sparrow &amp; Chicks</title>
+<meta name="description" content="An animated 3D Indian house sparrow flapping her wings over a woven nest with three happy chicks on a tree branch, drawn entirely in WebGL code.">
+<style>
+  html,body{margin:0;height:100%;background:#0a0910;overflow:hidden}
+  canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+  canvas:active{cursor:grabbing}
+  #bar{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);display:flex;gap:12px;align-items:center;
+       white-space:nowrap;padding:8px 14px;border-radius:999px;background:rgba(0,0,0,.45);
+       backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);font:13px system-ui,sans-serif;color:#f5efe6}
+  button{border:0;cursor:pointer;font:inherit;color:inherit;background:none;padding:4px 6px}
+  button:hover{color:#fff}
+  .dot{flex:none;width:20px;height:20px;border-radius:50%;border:2px solid transparent;padding:0}
+  .dot[aria-pressed="true"]{border-color:#fff}
+  #err{position:fixed;inset:0;display:none;place-content:center;color:#eee;font:15px system-ui;text-align:center;padding:24px}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Animated 3D Indian sparrow flapping her wings on a nest with three happy chicks"></canvas>
+<div id="bar">
+  <button id="nap">Stop Flapping</button>
+  <button class="dot" data-p="0" style="background:#000;box-shadow:0 0 0 1px #777" aria-label="Midnight Black" aria-pressed="true"></button>
+  <button class="dot" data-p="1" style="background:linear-gradient(135deg,#ffd37a,#e8874b)" aria-label="Golden Dawn" aria-pressed="false"></button>
+  <button class="dot" data-p="2" style="background:linear-gradient(135deg,#ff9a76,#6e438a)" aria-label="Dusk Glow" aria-pressed="false"></button>
+  <button class="dot" data-p="3" style="background:linear-gradient(135deg,#7ba4f7,#162040)" aria-label="Moonlit Night" aria-pressed="false"></button>
+</div>
+<div id="err">This animation needs WebGL, which this browser has turned off or doesn't support.</div>
+<script>
+(() => {
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl', {antialias: true, alpha: false});
+if (!gl) { document.getElementById('err').style.display = 'grid'; return; }
+
+/* ---------- shared GLSL noise ---------- */
+const NOISE = `
+float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){return noise(p)*.55+noise(p*2.1+3.7)*.3+noise(p*4.3+1.9)*.15;}
+`;
+
+/* ---------- sky backdrop shader ---------- */
+const skyVS = `
+attribute vec2 a;
+varying vec2 vUV;
+void main(){vUV=a*.5+.5; gl_Position=vec4(a,0.999,1.);}`;
+
+const skyFS = `precision highp float;` + NOISE + `
+uniform vec3 uSkyTop,uSkyMid,uSkyBot,uSunCol;
+uniform float uTime,uStars,uAspect;
+varying vec2 vUV;
+void main(){
+  vec2 uv=vUV;
+  vec3 col=mix(uSkyBot,uSkyMid,smoothstep(0.,.52,uv.y));
+  col=mix(col,uSkyTop,smoothstep(.42,1.,uv.y));
+  /* warm sun / moon halo behind the tree */
+  vec2 sp=vec2((uv.x-.68)*uAspect,uv.y-.62);
+  float sd=length(sp);
+  float halo=smoothstep(.02,.2,uSkyMid.r);
+  col+=uSunCol*exp(-sd*2.6)*.55*halo;
+  col+=uSunCol*exp(-sd*11.)*.65*halo;
+  /* soft misty clouds */
+  float cl=fbm(vec2(uv.x*2.6+uTime*.008,uv.y*4.5));
+  col=mix(col,mix(uSkyMid,uSunCol,.35),smoothstep(.48,.82,cl)*.18*smoothstep(.15,.75,uv.y)*halo);
+  /* gentle stars at night */
+  if(uStars>.01){
+    vec2 g=floor(uv*vec2(95.*uAspect,95.)), f=fract(uv*vec2(95.*uAspect,95.))-.5;
+    float h=hash(g);
+    float tw=.5+.5*sin(uTime*(1.6+h*3.)+h*40.);
+    float s=smoothstep(.92,1.,h)*(1.-smoothstep(.04,.16,length(f)))*tw;
+    col+=vec3(.92,.95,1.)*s*uStars*smoothstep(.25,.7,uv.y);
+  }
+  /* subtle vignette */
+  float vg=length((uv-.5)*vec2(1.1,1.));
+  col*=1.-smoothstep(.62,1.25,vg)*.32;
+  gl_FragColor=vec4(col,1.);
+}`;
+
+/* ---------- main organic 3D shader ---------- */
+/* Uses one shader for branches, leaves, nest, sparrow body, feathers, eyes, beaks, chicks */
+const mainVS = `
+uniform mat4 uVP,uM;
+uniform float uKind,uTime,uSeed,uBend,uCup,uTaper;
+attribute vec3 aPos;
+attribute vec3 aNrm;
+attribute vec2 aUV;
+varying vec3 vN,vP;
+varying vec2 vUV;
+varying vec3 vLocal;
+void main(){
+  vec3 p=aPos, n=aNrm;
+  /* organic feather / leaf curvature in vertex shader */
+  if(uKind>1.5 && uKind<3.5){
+    float u=aUV.x, v=aUV.y;
+    float arch=uBend*u*u + uCup*v*v*(.4+.6*u);
+    p.y+=arch;
+    p.z*=mix(1.,uTaper,u);
+    if(uKind>2.5){
+      /* leaf breeze */
+      p.y+=sin(uTime*1.8+uSeed*12.+u*2.4)*.022*u;
+      p.z+=cos(uTime*1.3+uSeed*9.)*.01*u;
+    }
+    n=normalize(vec3(-2.*uBend*u,1.,-2.*uCup*v));
+  }
+  vec4 wp=uM*vec4(p,1.);
+  vP=wp.xyz;
+  vN=normalize(mat3(uM)*n);
+  vUV=aUV;
+  vLocal=aPos;
+  gl_Position=uVP*wp;
+}`;
+
+const mainFS = `precision highp float;` + NOISE + `
+uniform float uKind,uSeed,uTime,uAlpha,uPat,uTaper;
+uniform vec3 uColA,uColB,uColC,uRim,uSunDir,uSunCol,uEye,uAmb;
+varying vec3 vN,vP;
+varying vec2 vUV;
+varying vec3 vLocal;
+
+vec3 shade(vec3 base,vec3 n,vec3 V,float specPow,float specAmt,float trans,float rimAmt){
+  vec3 L=normalize(uSunDir);
+  float d=dot(n,L);
+  vec3 c=base*(uAmb + uSunCol*.88*max(d,0.));
+  c+=base*uSunCol*max(-d,0.)*trans;
+  vec3 H=normalize(L+V);
+  c+=uSunCol*pow(max(dot(n,H),0.),specPow)*specAmt;
+  float fres=pow(1.-max(dot(n,V),0.),2.8);
+  c+=uRim*fres*rimAmt;
+  return c;
+}
+
+void main(){
+  vec3 V=normalize(uEye-vP), n=normalize(vN);
+  if(dot(n,V)<0.) n=-n;
+  vec2 uv=vUV;
+  vec3 col=uColA;
+  float sp=18., sa=.12, tr=.25, rm=.35;
+
+  if(uKind<.5){
+    /* 0: tree bark */
+    float g=fbm(vec2(uv.x*3.5+uSeed,uv.y*14.+fbm(uv*6.)*.8));
+    float groove=smoothstep(.25,.75,fbm(vec2(uv.x*5.,uv.y*28.+uSeed*3.)));
+    col=mix(uColA,uColB,g);
+    col*=0.62+0.5*groove;
+    /* subtle moss on upper side */
+    float moss=smoothstep(.35,.85,n.y)*smoothstep(.45,.75,fbm(uv*7.+uSeed));
+    col=mix(col,uColC,moss*.55);
+    sp=12.; sa=.05; tr=.05; rm=.32;
+  } else if(uKind<1.5){
+    /* 1: woven nest bowl / straw twigs */
+    float w1=sin(uv.x*42.+fbm(uv*9.+uSeed)*3.2);
+    float w2=sin(uv.y*34.-fbm(uv*8.+uSeed*2.)*2.8);
+    float weave=smoothstep(-.6,.8,max(w1,w2));
+    float patch_=fbm(uv*12.+uSeed*5.);
+    col=mix(uColA,uColB,weave*.65+patch_*.35);
+    col=mix(col,uColC,smoothstep(.55,.95,uv.y)*0.25);
+    sp=14.; sa=.06; tr=.12; rm=.38;
+  } else if(uKind<2.5){
+    /* 2: sparrow wing/tail feather blade */
+    float u=uv.x, av=abs(uv.y);
+    float barbs=sin((u*28.-av*16.)*3.14159+noise(uv*20.+uSeed)*1.5);
+    float fz=noise(vec2(u*80.+uSeed*17.,av*10.));
+    if(av + fz*.16 > 1.02 - 0.1*smoothstep(.7,1.,u)) discard;
+    /* rachis (central shaft) */
+    float shaft=exp(-av*av*260.);
+    /* rich dark-to-warm-buff Indian house sparrow feather pattern */
+    col=mix(uColA,uColB,smoothstep(.1,.85,u));
+    col*=0.82+0.26*smoothstep(-.4,.8,barbs);
+    /* pale warm buff feather margin */
+    float margin=smoothstep(.62,.98,av+smoothstep(.75,1.,u)*.38);
+    col=mix(col,uColC,margin*.82);
+    col=mix(col,uColA*.55,shaft*.65);
+    sp=22.; sa=.14; tr=.42; rm=.55;
+  } else if(uKind<3.5){
+    /* 3: tree leaf (peepal / neem inspired) */
+    float u=uv.x, av=abs(uv.y);
+    float edge=noise(vec2(u*40.+uSeed*5.,av*8.));
+    if(av + edge*.08 > 1.02) discard;
+    float midrib=exp(-av*av*180.);
+    float veins=pow(abs(sin((u*11.-av*5.)*3.14159)),14.)*(1.-u*.4);
+    col=mix(uColA,uColB,smoothstep(.05,.9,u)+fbm(uv*6.+uSeed)*.2);
+    col=mix(col,uColC,midrib*.65 + veins*.35);
+    sp=26.; sa=.18; tr=.68; rm=.48;
+  } else if(uKind<4.5){
+    /* 4: plumage. uPat 0 chick down, 1 mother body, 2 mother head */
+    vec3 lp=vLocal;
+    float belly=smoothstep(-.3,.45,-lp.y+lp.x*.3);
+    col=mix(uColA,uColB,belly);
+    /* overlapping little feathers with pale edges */
+    vec2 g=vec2(lp.x*8.+uSeed, atan(lp.z,lp.y)*5.);
+    g.y+=mod(floor(g.x),2.)*.5;
+    vec2 f=fract(g)-.5;
+    float scal=smoothstep(.28,.5,length(vec2(f.x+.18,f.y*.85)));
+    col*=.9+.22*scal+.16*noise(vec2(lp.x*30.+uSeed,lp.z*30.+lp.y*22.));
+    if(uPat>.5 && uPat<1.5){
+      float st=smoothstep(.48,.72,noise(vec2(lp.x*3.5+uSeed,lp.z*13.)));
+      col=mix(col,uColC,st*smoothstep(-.05,.4,lp.y)*.9);
+    } else if(uPat>1.5){
+      float side=smoothstep(.35,.6,abs(lp.z)), back=1.-smoothstep(.35,.75,lp.x);
+      float brow=1.-smoothstep(.07,.15,abs(lp.y-.48+.2*max(-lp.x,0.)));
+      float line=1.-smoothstep(.06,.13,abs(lp.y-.17));
+      col=mix(col,vec3(.95,.86,.66),brow*side*back);
+      col=mix(col,uColC,line*side*(1.-smoothstep(.2,.5,lp.x)));
+    } else {
+      float d=smoothstep(.55,.8,noise(vec2(lp.x*9.+uSeed,lp.z*9.-lp.y*7.)));
+      col=mix(col,uColC,d*(1.-belly)*.6);
+    }
+    sp=18.; sa=.10; tr=.25; rm=.62;
+  } else if(uKind<5.5){
+    /* 5: beak / legs (smooth horn/golden gape) */
+    col=mix(uColA,uColB,smoothstep(0.,1.,uv.x));
+    sp=34.; sa=.28; tr=.15; rm=.32;
+  } else {
+    /* 6: glossy eye */
+    vec3 L=normalize(uSunDir);
+    float spec1=pow(max(dot(reflect(-L,n),V),0.),90.);
+    float spec2=pow(max(dot(reflect(-normalize(vec3(.4,.8,.6)),n),V),0.),60.);
+    gl_FragColor=vec4(uColA + vec3(1.,.98,.92)*(spec1*1.4+spec2*.75)*uTaper,1.);
+    return;
+  }
+
+  vec3 outCol=shade(col,n,V,sp,sa,tr,rm);
+  gl_FragColor=vec4(outCol,uAlpha);
+}`;
+
+/* ---------- hair fringe, grown from the same surfaces as the birds ---------- */
+const hairVS = `
+uniform mat4 uVP,uM;
+uniform float uTime,uMode,uBody,uBend,uCup,uLen;
+attribute vec4 a;   /* sphere: xyz, w. feather: u, side, 0, w.  w >= 1 marks the tip */
+varying float vA;
+void main(){
+  float tip=step(1.,a.w), k=fract(a.w);
+  vec3 j=vec3(fract(k*13.1),fract(k*29.7),fract(k*53.3))-.5;
+  vec4 wp;
+  if(uMode<.5){
+    vec3 q=a.xyz;
+    if(uBody>.5){                       /* same teardrop as buildBody() */
+      float t=smoothstep(0.,1.,-q.x);
+      q.y=q.y*(1.-.45*t)+.2*t*t; q.z*=1.-.55*t; q.x*=1.+.18*t;
+    }
+    wp=uM*vec4(q,1.);
+    vec3 c0=uM[0].xyz,c1=uM[1].xyz,c2=uM[2].xyz;
+    vec3 n=normalize(c0*a.x/dot(c0,c0)+c1*a.y/dot(c1,c1)+c2*a.z/dot(c2,c2));
+    vec3 dir=normalize(n*.75-normalize(c0)*.7+j*.5);
+    wp.xyz+=tip*dir*uLen*(.45+fract(k*7.13));
+  } else {
+    float u=a.x, side=a.y;
+    float w=.14*pow(max(sin(3.14159*(.08+.92*u)),0.),.72);
+    vec3 q=vec3(u,uBend*u*u+uCup*(.4+.6*u),side*w*.95);
+    q+=tip*vec3(.045+.03*fract(k*7.13),j.y*.025,side*(.014+.03*fract(k*3.7)));
+    wp=uM*vec4(q,1.);
+  }
+  wp.xyz+=tip*vec3(sin(uTime*3.+k*40.),cos(uTime*2.4+k*31.),0.)*.004;
+  gl_Position=uVP*wp;
+  vA=(1.-tip)*(.6+.4*sin(uTime*2.3+k*50.));
+}`;
+
+const hairFS = `precision highp float;
+uniform vec3 uCol; uniform float uAlpha; varying float vA;
+void main(){gl_FragColor=vec4(uCol,(.04+vA*.55)*uAlpha);}`;
+
+/* ---------- drifting golden pollen / fireflies / chirp sparks ---------- */
+const fxVS = `
+uniform mat4 uVP;
+uniform float uTime,uPx,uMode,uSleep,uAspect;
+attribute vec4 a;
+varying float vA;
+void main(){
+  float k=a.w;
+  if(uMode<.5){
+    /* golden dust / fireflies */
+    vec3 p=vec3(
+      a.x*4.2+sin(uTime*.35+k*19.)*.5,
+      mod(a.y*3.6+uTime*(.06+k*.08)+1.2,3.6)-1.0,
+      a.z*3.6+cos(uTime*.27+k*13.)*.45
+    );
+    gl_Position=uVP*vec4(p,1.);
+    gl_PointSize=uPx*(.55+k*1.1)/max(gl_Position.w,.2);
+    float fade=smoothstep(-1.,-.1,p.y)*(1.-smoothstep(1.8,2.6,p.y));
+    vA=fade*(.45+.55*sin(uTime*(1.8+k*2.)+k*45.));
+  } else if(uMode<1.5){
+    /* gentle wind streaks in clip space */
+    float x=mod(a.x+uTime*(.045+.11*k)+1.4,2.8)-1.4;
+    gl_Position=vec4(x+a.z*(.14+.28*k),a.y,0.,1.);
+    vA=(1.-abs(a.z*2.-1.))*(1.-smoothstep(.45,1.28,abs(x)))*(1.-smoothstep(.15,.85,abs(a.y-.1)));
+  } else if(uMode<2.5){
+    /* joyful rising chirp sparkles from the 3 chicks */
+    float life=fract(uTime*(.55+k*.25)+k);
+    vec3 origin=vec3(a.x,.44,a.z);
+    vec3 p=origin+vec3(
+      sin(life*6.28+k*25.)*.18*life,
+      life*.75,
+      cos(life*5.1+k*19.)*.16*life
+    );
+    gl_Position=uVP*vec4(p,1.);
+    gl_PointSize=uPx*(.65+k*.9)*(1.-life*.5)/max(gl_Position.w,.2);
+    vA=sin(life*3.14159)*.65*(1.-uSleep);
+  } else {
+    /* sleepy Zzz: a.xy letter corner, a.z which sleeper, a.w timing */
+    vec3 o=a.z<.5?vec3(-.42,.72,.1):(a.z<1.5?vec3(.06,.52,-.1):vec3(.3,.46,.12));
+    float life=fract(uTime*.22+k);
+    vec4 c=uVP*vec4(o+vec3(.16*life+sin(life*7.+a.z*2.)*.035,.42*life,0.),1.);
+    c.xy+=a.xy*(.013+.022*life)*vec2(1./min(uAspect,1.25),1.)*c.w*(uAspect<1.?.75:1.);
+    gl_Position=c;
+    vA=sin(life*3.14159)*smoothstep(.4,1.,uSleep);
+  }
+}`;
+
+const fxFS = `precision highp float;
+uniform float uMode;
+uniform vec3 uCol;
+varying float vA;
+void main(){
+  if(uMode>2.5){
+    gl_FragColor=vec4(.92,.95,1.,vA*.85);
+  } else if(uMode<.5 || uMode>1.5){
+    float d=length(gl_PointCoord-.5)*2.;
+    float a=pow(max(0.,1.-d),1.8)*vA*(uMode>1.5?.75:.58);
+    gl_FragColor=vec4(uCol,a);
+  } else {
+    gl_FragColor=vec4(uCol,vA*.075);
+  }
+}`;
+
+/* ---------- shader compiler ---------- */
+function compile(vs, fs) {
+  const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, 'precision highp float;' + vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(t);
+    gl.shaderSource(sh, s); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name.replace('[0]', '');
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  const attr = {};
+  const na = gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES);
+  for (let i = 0; i < na; i++) {
+    const name = gl.getActiveAttrib(p, i).name;
+    attr[name] = gl.getAttribLocation(p, name);
+  }
+  return {p, u, attr};
+}
+
+const Sky = compile(skyVS, skyFS);
+const Main = compile(mainVS, mainFS);
+const Hair = compile(hairVS, hairFS);
+const Fx = compile(fxVS, fxFS);
+
+/* ---------- deterministic PRNG & buffer helpers ---------- */
+let seed = 42;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+function makeMesh(data) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  return {b, n: data.length / 8};
+}
+function makeBuf(data, size) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  return {b, n: data.length / size, size};
+}
+function bindMesh(m, pr) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, m.b);
+  const stride = 32;
+  gl.enableVertexAttribArray(pr.attr.aPos);
+  gl.vertexAttribPointer(pr.attr.aPos, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(pr.attr.aNrm);
+  gl.vertexAttribPointer(pr.attr.aNrm, 3, gl.FLOAT, false, stride, 12);
+  gl.enableVertexAttribArray(pr.attr.aUV);
+  gl.vertexAttribPointer(pr.attr.aUV, 2, gl.FLOAT, false, stride, 24);
+}
+function bindAttr(buf, loc) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf.b);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, buf.size, gl.FLOAT, false, 0, 0);
+}
+
+/* ---------- procedural geometry builders ---------- */
+function pushV(out, px,py,pz, nx,ny,nz, u,v) {
+  out.push(px,py,pz, nx,ny,nz, u,v);
+}
+
+/* smooth UV sphere */
+function buildSphere(segU, segV, rx=1, ry=1, rz=1) {
+  const out = [];
+  const pt = (i, j) => {
+    const th = i / segU * Math.PI * 2;
+    const ph = j / segV * Math.PI;
+    const sp = Math.sin(ph), cp = Math.cos(ph);
+    const nx = sp * Math.cos(th), ny = cp, nz = sp * Math.sin(th);
+    return [nx*rx, ny*ry, nz*rz, nx, ny, nz, i/segU, j/segV];
+  };
+  for (let i = 0; i < segU; i++) for (let j = 0; j < segV; j++) {
+    const a = pt(i,j), b = pt(i+1,j), c = pt(i,j+1), d = pt(i+1,j+1);
+    out.push(...a, ...c, ...b, ...b, ...c, ...d);
+  }
+  return makeMesh(out);
+}
+
+/* tapered cone / beak */
+function buildCone(seg, len, radBase, radTip=0) {
+  const out = [];
+  for (let i = 0; i < seg; i++) {
+    const t0 = i/seg*Math.PI*2, t1 = (i+1)/seg*Math.PI*2;
+    const c0=Math.cos(t0), s0=Math.sin(t0), c1=Math.cos(t1), s1=Math.sin(t1);
+    const ny = 0.25;
+    pushV(out, 0, radBase*c0, radBase*s0, ny, c0, s0, 0, i/seg);
+    pushV(out, 0, radBase*c1, radBase*s1, ny, c1, s1, 0, (i+1)/seg);
+    pushV(out, len, radTip*c0, radTip*s0, ny, c0, s0, 1, i/seg);
+    pushV(out, 0, radBase*c1, radBase*s1, ny, c1, s1, 0, (i+1)/seg);
+    pushV(out, len, radTip*c1, radTip*s1, ny, c1, s1, 1, (i+1)/seg);
+    pushV(out, len, radTip*c0, radTip*s0, ny, c0, s0, 1, i/seg);
+  }
+  return makeMesh(out);
+}
+
+/* organic curving tube along a callback curve(t) -> [x,y,z] */
+function buildTube(curveFn, radiusFn, segU, segV, bump=0) {
+  const out = [];
+  const sub = (a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+  const cross = (a,b)=>[a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const nrm = a => { const l=Math.hypot(...a)||1; return [a[0]/l,a[1]/l,a[2]/l]; };
+  const rings = [];
+  for (let i = 0; i <= segU; i++) {
+    const t = i / segU;
+    const p = curveFn(t);
+    const p1 = curveFn(Math.min(1, t + 0.01));
+    const p0 = curveFn(Math.max(0, t - 0.01));
+    const T = nrm(sub(p1, p0));
+    const ref = Math.abs(T[1]) < 0.9 ? [0,1,0] : [1,0,0];
+    const B = nrm(cross(T, ref));
+    const N = nrm(cross(B, T));
+    const r = radiusFn(t);
+    const ring = [];
+    for (let j = 0; j <= segV; j++) {
+      const a = j / segV * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      const wb = bump ? (1 + bump * Math.sin(t*22 + a*3) * Math.sin(t*Math.PI)) : 1;
+      const rr = r * wb;
+      const nx = N[0]*ca + B[0]*sa, ny = N[1]*ca + B[1]*sa, nz = N[2]*ca + B[2]*sa;
+      ring.push([p[0]+nx*rr, p[1]+ny*rr, p[2]+nz*rr, nx,ny,nz, t, j/segV]);
+    }
+    rings.push(ring);
+  }
+  for (let i = 0; i < segU; i++) for (let j = 0; j < segV; j++) {
+    const a=rings[i][j], b=rings[i+1][j], c=rings[i][j+1], d=rings[i+1][j+1];
+    out.push(...a, ...c, ...b, ...b, ...c, ...d);
+  }
+  return makeMesh(out);
+}
+
+/* woven nest bowl (outer + inner thick rounded cup) */
+function buildNestBowl(segA, segR) {
+  const out = [];
+  const profile = (s) => {
+    /* s: 0 = inner bottom center, 0.5 = rim top, 1 = outer bottom center */
+    const th = s * Math.PI;
+    const outerR = 0.72, innerR = 0.52, depth = 0.36;
+    if (s < 0.45) {
+      const k = s / 0.45;
+      return [innerR * Math.sin(k * Math.PI * 0.5), -depth * Math.cos(k * Math.PI * 0.5) * 0.65 + 0.08];
+    } else if (s < 0.58) {
+      const k = (s - 0.45) / 0.13;
+      const ang = k * Math.PI;
+      return [(innerR + outerR) * 0.5 - (outerR - innerR) * 0.5 * Math.cos(ang), 0.10 + Math.sin(ang) * 0.11];
+    } else {
+      const k = (s - 0.58) / 0.42;
+      return [outerR * Math.cos(k * Math.PI * 0.5), 0.08 - depth * Math.sin(k * Math.PI * 0.5) * 1.15];
+    }
+  };
+  const pt = (i, j) => {
+    const a = i / segA * Math.PI * 2;
+    const s = j / segR;
+    const [r0, y0] = profile(s);
+    const wob = 1 + 0.045 * Math.sin(a * 7 + s * 9) + 0.03 * Math.cos(a * 11 - s * 6);
+    const r = r0 * wob;
+    const y = y0 + 0.018 * Math.sin(a * 5 + s * 8);
+    const nx = Math.cos(a) * (s > 0.5 ? 1 : -0.65);
+    const ny = s > 0.42 && s < 0.62 ? 1 : (s > 0.5 ? -0.4 : 0.75);
+    const nz = Math.sin(a) * (s > 0.5 ? 1 : -0.65);
+    const nl = Math.hypot(nx,ny,nz)||1;
+    return [Math.cos(a)*r, y, Math.sin(a)*r, nx/nl, ny/nl, nz/nl, i/segA, s];
+  };
+  for (let i = 0; i < segA; i++) for (let j = 0; j < segR; j++) {
+    const a=pt(i,j), b=pt(i+1,j), c=pt(i,j+1), d=pt(i+1,j+1);
+    out.push(...a, ...c, ...b, ...b, ...c, ...d);
+  }
+  return makeMesh(out);
+}
+
+/* parametric flat blade bent in vertex shader (for feathers and leaves) */
+function buildBlade(nx, ny, widthFn, len=1) {
+  const out = [];
+  const pt = (i, j) => {
+    const u = i / nx;
+    const v = (j / ny) * 2 - 1;
+    const w = widthFn(u);
+    return [u * len, 0, v * w, 0, 1, 0, u, v];
+  };
+  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) {
+    const a=pt(i,j), b=pt(i+1,j), c=pt(i,j+1), d=pt(i+1,j+1);
+    out.push(...a, ...b, ...c, ...b, ...d, ...c);
+  }
+  return makeMesh(out);
+}
+
+/* ---------- build static meshes ---------- */
+const skyBuf = makeBuf([-1,-1, 1,-1, -1,1, 1,-1, 1,1, -1,1], 2);
+const sphereGeo = buildSphere(20, 14, 1, 1, 1);
+const beakGeo = buildCone(12, 1, 0.34, 0.02);
+const nestBowlGeo = buildNestBowl(40, 18);
+
+const featherGeo = buildBlade(12, 6, u => 0.14 * Math.pow(Math.max(Math.sin(Math.PI * (0.08 + 0.92 * u)), 0), 0.72), 1);
+const leafGeo = buildBlade(10, 6, u => 0.22 * Math.pow(Math.max(Math.sin(Math.PI * u), 0), 0.85) * (1 - 0.35 * Math.pow(u, 3)), 0.62);
+
+/* main tree branch sweeping organically under the nest */
+const mainBranch = buildTube(
+  t => [-3.8 + t * 7.8, -0.58 + Math.sin(t * 2.55) * 0.34 - (t - 0.45) * (t - 0.45) * 0.55, 0.35 - t * 0.9 + Math.sin(t * 3.1) * 0.22],
+  t => 0.32 * (1 - t * 0.78) + 0.05 * Math.sin(t * 9) * (1 - t),
+  40, 14, 0.08
+);
+/* cradling back fork */
+const forkLeft = buildTube(
+  t => [-0.45 - t * 1.9, -0.22 + t * 1.35 + Math.sin(t * 3) * 0.12, -0.22 - t * 0.75],
+  t => 0.16 * (1 - t * 0.82),
+  22, 10, 0.07
+);
+const forkRight = buildTube(
+  t => [0.55 + t * 2.0, -0.24 + t * 1.15 - Math.sin(t * 2.6) * 0.1, -0.18 - t * 0.55],
+  t => 0.15 * (1 - t * 0.82),
+  22, 10, 0.07
+);
+const forkTwig = buildTube(
+  t => [-1.3 - t * 1.15, 0.48 + t * 0.78, -0.52 + t * 0.45],
+  t => 0.085 * (1 - t * 0.84),
+  16, 8, 0.05
+);
+const legGeo = buildTube(
+  t => [t * 0.12, -t * 0.28, 0],
+  t => 0.022 * (1 - t * 0.25),
+  6, 6, 0
+);
+
+/* woven twig strands encircling the nest rim and jutting out */
+const twigs = [];
+for (let i = 0; i < 230; i++) {
+  const ang = i / 230 * Math.PI * 2 + (rnd() - 0.5) * 0.2;
+  const span = 0.55 + rnd() * 0.7;
+  const yBase = -0.29 + Math.pow(rnd(), 0.8) * 0.47;
+  /* follow the outside of the bowl so the straw covers it */
+  const down = Math.min(1, Math.max(0, (0.08 - yBase) / 0.414));
+  const rBase = 0.72 * Math.sqrt(1 - down * down) + rnd() * 0.07;
+  const tilt = (rnd() - 0.5) * 0.2;
+  const outPoke = rnd() < 0.35 ? 0.16 + rnd() * 0.18 : 0.03;
+  twigs.push({
+    mesh: buildTube(
+      t => {
+        const a = ang + (t - 0.5) * span;
+        const r = rBase + Math.sin(t * Math.PI) * 0.05 + (t > 0.7 ? (t - 0.7) * outPoke * 3.0 : 0);
+        return [Math.cos(a) * r, yBase + (t - 0.5) * tilt + Math.sin(t * Math.PI) * 0.03, Math.sin(a) * r];
+      },
+      (r0 => t => r0 * (1 - t * 0.35))(0.011 + rnd() * 0.01),
+      8, 5, 0
+    ),
+    seed: rnd() * 10
+  });
+}
+
+/* leaf clusters placed around the forks & right/left branch */
+const leaves = [];
+const leafAnchors = [
+  [-2.35, 1.05, -0.95], [-1.95, 0.85, -0.78], [-1.62, 0.62, -0.68], [-2.18, 1.22, -0.18],
+  [-1.78, 0.92, -0.35], [-2.45, 0.82, -0.45], [-2.95, -0.32, 0.28], [-2.55, -0.25, 0.38],
+  [1.65, 0.38, -0.45], [2.15, 0.68, -0.62], [2.52, 0.88, -0.72], [2.75, 0.55, -0.42],
+  [2.32, -0.38, -0.18], [2.95, -0.48, -0.32], [1.95, 0.22, -0.28], [-0.95, 0.42, -0.58],
+];
+leafAnchors.forEach(([x,y,z]) => {
+  const count = 4;
+  for (let i = 0; i < count; i++) {
+    leaves.push({
+      x: x + (rnd() - 0.5) * 0.28,
+      y: y + (rnd() - 0.5) * 0.22,
+      z: z + (rnd() - 0.5) * 0.24,
+      ry: rnd() * Math.PI * 2,
+      rx: -0.35 + rnd() * 0.75,
+      rz: -0.5 + rnd() * 0.8,
+      s: 0.75 + rnd() * 0.65,
+      seed: rnd() * 20
+    });
+  }
+});
+
+/* teardrop bird body: a sphere pinched and lifted towards the tail */
+function buildBody(segU, segV) {
+  const out = [];
+  const shape = (i, j) => {
+    const th = i / segU * Math.PI * 2, ph = j / segV * Math.PI, sp = Math.sin(ph);
+    let x = sp * Math.cos(th), y = Math.cos(ph), z = sp * Math.sin(th);
+    const n = [x, y, z];
+    const k = Math.min(1, Math.max(0, -x)), t = k * k * (3 - 2 * k);
+    y = y * (1 - 0.45 * t) + 0.2 * t * t; z *= 1 - 0.55 * t; x *= 1 + 0.18 * t;
+    return [x, y, z, ...n, i / segU, j / segV];
+  };
+  for (let i = 0; i < segU; i++) for (let j = 0; j < segV; j++) {
+    const a = shape(i,j), b = shape(i+1,j), c = shape(i,j+1), d = shape(i+1,j+1);
+    out.push(...a, ...c, ...b, ...b, ...c, ...d);
+  }
+  return makeMesh(out);
+}
+const bodyGeo = buildBody(28, 20);
+
+/* hair roots; heads keep the eyes and beak clear */
+function sphereHairs(count, isHead) {
+  const out = [];
+  for (let made = 0; made < count;) {
+    const th = rnd() * Math.PI * 2, y = rnd() * 2 - 1, r = Math.sqrt(1 - y * y);
+    const x = r * Math.cos(th), z = r * Math.sin(th), k = rnd() * 0.999;
+    if (isHead && (x > 0.8 || Math.hypot(x - 0.55, y - 0.18, Math.abs(z) - 0.77) < 0.36)) continue;
+    out.push(x, y, z, k, x, y, z, k + 1); made++;
+  }
+  return makeBuf(out, 4);
+}
+const bodyHairs = sphereHairs(1700, false), headHairs = sphereHairs(850, true);
+const edge = [];
+for (let i = 0; i < 110; i++) {
+  const u = 0.12 + rnd() * 0.88, side = i % 2 ? 1 : -1, k = rnd() * 0.999;
+  edge.push(u, side, 0, k, u, side, 0, k + 1);
+}
+const featherHairs = makeBuf(edge, 4);
+
+/* ambient pollen / fireflies, wind streaks, and happy chirp sparkles */
+const pollenPts = [];
+for (let i = 0; i < 120; i++) pollenPts.push(rnd()*2-1, rnd(), rnd()*2-1, rnd());
+const pollenBuf = makeBuf(pollenPts, 4);
+
+const streakPts = [];
+for (let i = 0; i < 70; i++) {
+  const x = rnd()*2.8-1.4, y = rnd()*1.4-.5, w = rnd();
+  streakPts.push(x,y,0,w, x,y,.5,w, x,y,.5,w, x,y,1,w);
+}
+const streakBuf = makeBuf(streakPts, 4);
+
+const chirpPts = [];
+const chickPositions = [
+  [-0.20, 0.21,  0.14, 0.0, 0.82],  /* left-front chick */
+  [ 0.04, 0.24, -0.10, 2.1, 0.90],  /* center-back chick */
+  [ 0.26, 0.21,  0.12, 4.2, 0.84],  /* right-front chick */
+];
+for (let i = 0; i < 42; i++) {
+  const ch = chickPositions[i % 3];
+  chirpPts.push(ch[0] + (rnd()-0.5)*0.08, 0, ch[2] + (rnd()-0.5)*0.08, rnd());
+}
+const chirpBuf = makeBuf(chirpPts, 4);
+
+/* the letter Z as three thick strokes */
+const zzz = [];
+const Z_STROKES = [[[-1,1],[1,1],[1,.6],[-1,.6]], [[.45,.6],[1,.6],[-.45,-.6],[-1,-.6]], [[-1,-.6],[1,-.6],[1,-1],[-1,-1]]];
+for (let who = 0; who < 3; who++) for (let n = 0; n < 3; n++) for (const q of Z_STROKES)
+  for (const c of [0, 1, 2, 0, 2, 3]) zzz.push(q[c][0], q[c][1], who, n / 3 + who * 0.13);
+const zzzBuf = makeBuf(zzz, 4);
+
+/* ---------- lighting & mood palettes ---------- */
+const MOODS = [
+  { /* Midnight black, as in the water lily scene */
+    skyTop: [0.0, 0.0, 0.004], skyMid: [0.004, 0.012, 0.022], skyBot: [0.0, 0.004, 0.008],
+    sunCol: [1.00, 0.90, 0.72], sunDir: [-0.35, 0.75, 0.55],
+    amb: [0.40, 0.38, 0.40], rim: [1.00, 0.84, 0.62],
+    leafA: [0.04, 0.17, 0.08], leafB: [0.14, 0.38, 0.13], leafC: [0.46, 0.66, 0.26],
+    fxCol: [1.00, 0.86, 0.46], stars: 0.0
+  },
+  { /* Golden Dawn */
+    skyTop: [0.16, 0.28, 0.50], skyMid: [0.78, 0.52, 0.36], skyBot: [0.98, 0.78, 0.48],
+    sunCol: [1.00, 0.86, 0.58], sunDir: [0.55, 0.52, -0.65],
+    amb: [0.34, 0.30, 0.32], rim: [1.00, 0.86, 0.56],
+    leafA: [0.14, 0.32, 0.12], leafB: [0.38, 0.56, 0.16], leafC: [0.68, 0.76, 0.28],
+    fxCol: [1.00, 0.88, 0.48], stars: 0.0
+  },
+  { /* Dusk Glow */
+    skyTop: [0.14, 0.12, 0.28], skyMid: [0.56, 0.28, 0.44], skyBot: [0.95, 0.54, 0.38],
+    sunCol: [1.00, 0.62, 0.42], sunDir: [0.62, 0.30, -0.72],
+    amb: [0.28, 0.22, 0.34], rim: [1.00, 0.66, 0.48],
+    leafA: [0.12, 0.24, 0.16], leafB: [0.30, 0.42, 0.18], leafC: [0.72, 0.54, 0.32],
+    fxCol: [1.00, 0.70, 0.46], stars: 0.18
+  },
+  { /* Moonlit Night */
+    skyTop: [0.02, 0.04, 0.12], skyMid: [0.07, 0.13, 0.27], skyBot: [0.14, 0.24, 0.42],
+    sunCol: [0.68, 0.82, 1.00], sunDir: [0.48, 0.62, -0.62],
+    amb: [0.18, 0.23, 0.34], rim: [0.62, 0.80, 1.00],
+    leafA: [0.05, 0.15, 0.14], leafB: [0.12, 0.28, 0.22], leafC: [0.36, 0.54, 0.58],
+    fxCol: [0.96, 0.90, 0.48], stars: 1.0
+  }
+];
+let targetMood = 0;
+const mood = JSON.parse(JSON.stringify(MOODS[0]));
+
+/* ---------- 4x4 matrix math ---------- */
+function mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  return o;
+}
+const ident = () => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+const mT = (x,y,z) => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]);
+const mS = (x,y,z) => new Float32Array([x,0,0,0, 0,y,0,0, 0,0,z,0, 0,0,0,1]);
+const mRX = a => { const c=Math.cos(a),s=Math.sin(a); return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]); };
+const mRY = a => { const c=Math.cos(a),s=Math.sin(a); return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]); };
+const mRZ = a => { const c=Math.cos(a),s=Math.sin(a); return new Float32Array([c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]); };
+
+function camera(yaw, pitch, dist, aspect) {
+  const t = [0.0, 0.38, 0.0];
+  const e = [t[0] + dist*Math.cos(pitch)*Math.sin(yaw), t[1] + dist*Math.sin(pitch), t[2] + dist*Math.cos(pitch)*Math.cos(yaw)];
+  const nrm = v => { const l = Math.hypot(...v)||1; return v.map(q => q/l); };
+  const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const f = nrm([e[0]-t[0], e[1]-t[1], e[2]-t[2]]), r = nrm(cross([0,1,0], f)), u = cross(f, r);
+  const view = new Float32Array([r[0],u[0],f[0],0, r[1],u[1],f[1],0, r[2],u[2],f[2],0, -dot(r,e),-dot(u,e),-dot(f,e),1]);
+  const fl = 1 / Math.tan(.39), n = 0.2, far = 40;
+  const proj = new Float32Array([fl/aspect,0,0,0, 0,fl,0,0, 0,0,(far+n)/(n-far),-1, 0,0,2*far*n/(n-far),0]);
+  return {vp: mul(proj, view), eye: e};
+}
+
+/* ---------- user input ---------- */
+let yaw = 0.16, pitch = 0.28, zoom = 1.0, pinch = 0;
+let sleeping = false, nap = 0, sleep = 0, last = 0;   /* sleep: 0 awake, 1 fast asleep */
+const mix = (a, b, k = sleep) => a + (b - a) * k;
+const ptr = new Map();
+cv.addEventListener('pointerdown', e => { ptr.set(e.pointerId, [e.clientX, e.clientY]); cv.setPointerCapture(e.pointerId); pinch = 0; });
+const up = e => { ptr.delete(e.pointerId); pinch = 0; };
+cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+cv.addEventListener('pointermove', e => {
+  const p = ptr.get(e.pointerId); if (!p) return;
+  const dx = e.clientX - p[0], dy = e.clientY - p[1];
+  ptr.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ptr.size === 1) { yaw -= dx * 0.006; pitch = Math.min(1.05, Math.max(-0.18, pitch + dy * 0.005)); }
+  else {
+    const [a,b] = [...ptr.values()], d = Math.hypot(a[0]-b[0], a[1]-b[1]);
+    if (pinch) zoom = Math.min(1.85, Math.max(0.5, zoom * pinch / d));
+    pinch = d;
+  }
+});
+cv.addEventListener('wheel', e => { e.preventDefault(); zoom = Math.min(1.85, Math.max(0.5, zoom * Math.exp(e.deltaY * 0.001))); }, {passive: false});
+const napBtn = document.getElementById('nap');
+napBtn.onclick = () => {
+  sleeping = !sleeping;
+  napBtn.textContent = sleeping ? 'Wake Up' : 'Stop Flapping';
+};
+document.querySelectorAll('.dot').forEach(b => b.onclick = () => {
+  targetMood = +b.dataset.p;
+  document.querySelectorAll('.dot').forEach(o => o.setAttribute('aria-pressed', o === b));
+});
+
+/* ---------- draw helper ---------- */
+let fringe = [];
+function setMainStyle(kind, colA, colB, colC, seed=0, bend=0, cup=0, taper=1, alpha=1, pat=0) {
+  gl.uniform1f(Main.u.uPat, pat);
+  gl.uniform1f(Main.u.uKind, kind);
+  gl.uniform3fv(Main.u.uColA, colA);
+  gl.uniform3fv(Main.u.uColB, colB);
+  gl.uniform3fv(Main.u.uColC, colC);
+  gl.uniform1f(Main.u.uSeed, seed);
+  gl.uniform1f(Main.u.uBend, bend);
+  gl.uniform1f(Main.u.uCup, cup);
+  gl.uniform1f(Main.u.uTaper, taper);
+  gl.uniform1f(Main.u.uAlpha, alpha);
+}
+function drawGeo(mesh, M) {
+  bindMesh(mesh, Main);
+  gl.uniformMatrix4fv(Main.u.uM, false, M);
+  gl.drawArrays(gl.TRIANGLES, 0, mesh.n);
+}
+
+function hairOn(buf, M, o) { fringe.push(Object.assign({buf, M, mode: 0, body: 0, bend: 0, cup: 0, len: 0}, o)); }
+function feather(M, bend, cup, col) {
+  drawGeo(featherGeo, M);
+  hairOn(featherHairs, M, {mode: 1, bend, cup, col, alpha: .5});
+}
+
+/* ---------- sparrow colors (Indian House Sparrow / Gauraiya) ---------- */
+const COL_BARK_A = [0.22, 0.14, 0.09], COL_BARK_B = [0.40, 0.27, 0.17], COL_MOSS = [0.22, 0.34, 0.14];
+const COL_NEST_A = [0.24, 0.16, 0.08], COL_NEST_B = [0.56, 0.42, 0.21], COL_NEST_C = [0.76, 0.62, 0.36];
+const SP_BACK    = [0.46, 0.30, 0.19], SP_BELLY   = [0.88, 0.81, 0.68], SP_STREAK = [0.20, 0.12, 0.07];
+const SP_HEAD_A  = [0.50, 0.34, 0.22], SP_HEAD_B  = [0.84, 0.75, 0.60], SP_BROW   = [0.92, 0.82, 0.64];
+const SP_FEATH_A = [0.24, 0.15, 0.09], SP_FEATH_B = [0.55, 0.36, 0.22], SP_FEATH_C = [0.88, 0.77, 0.58];
+const SP_BEAK_A  = [0.42, 0.32, 0.22], SP_BEAK_B  = [0.22, 0.17, 0.12];
+const CH_BODY_A  = [0.68, 0.54, 0.38], CH_BODY_B  = [0.95, 0.88, 0.74], CH_STREAK = [0.44, 0.32, 0.20];
+const CH_BEAK_A  = [1.00, 0.82, 0.20], CH_BEAK_B  = [0.88, 0.52, 0.14];
+const EYE_DARK   = [0.02, 0.02, 0.03];
+
+function drawEye(headM, x, y, z, r, lidCol) {
+  setMainStyle(6, EYE_DARK, EYE_DARK, EYE_DARK, 0, 0, 0, 1 - sleep);
+  drawGeo(sphereGeo, mul(headM, mul(mT(x, y - r * 0.25 * sleep, z), mS(mix(r, r * 1.3), mix(r, r * 0.22), r))));
+  if (sleep > 0.05) {
+    setMainStyle(4, lidCol, lidCol, lidCol, 0);
+    drawGeo(sphereGeo, mul(headM, mul(mT(x, y + r * 0.3, z * 0.985), mS(r * 1.15 * sleep, r * 0.62 * sleep, r * 0.85 * sleep))));
+  }
+}
+
+/* ---------- draw Mother Sparrow ---------- */
+const CREAM = [1.0, 0.86, 0.62];
+function drawMother(t, flapRate) {
+  const awake = 1 - sleep;
+  const flap = Math.sin(t * flapRate) * awake;
+  const flapLag = Math.sin(t * flapRate - 0.55) * awake;
+  const bob = (Math.abs(flap) * 0.045 + Math.sin(t * 2.2) * 0.015) * awake - 0.07 * sleep;
+  const breath = 1 + Math.sin(t * 1.8) * 0.03 * sleep;
+  const pitchBody = mix(0.24, 0.12) + flap * 0.08;
+  /* perched on the left rim, facing her chicks */
+  const root = mul(mT(-0.66, 0.50 + bob, 0.08), mul(mRY(-0.22 + Math.sin(t * 0.9) * 0.06 * awake), mRZ(-0.1 + pitchBody * 0.3)));
+
+  /* plump teardrop body */
+  const bodyM = mul(root, mS(0.33, 0.23 * breath, 0.22 * breath));
+  setMainStyle(4, SP_BACK, SP_BELLY, SP_STREAK, 1.3, 0, 0, 1, 1, 1);
+  drawGeo(bodyGeo, bodyM);
+  hairOn(bodyHairs, bodyM, {body: 1, len: .045, col: CREAM, alpha: .34});
+
+  /* legs perched down onto nest rim */
+  setMainStyle(5, [0.58, 0.38, 0.28], [0.42, 0.26, 0.18], [0.3,0.2,0.1], 0);
+  drawGeo(legGeo, mul(root, mul(mT(0.02, -0.14, 0.09), mRZ(0.18))));
+  drawGeo(legGeo, mul(root, mul(mT(0.02, -0.14, -0.09), mRZ(0.18))));
+
+  /* head looking down happily toward chicks */
+  const headM = mul(root, mul(
+    mT(mix(0.29, 0.25), mix(0.17, 0.12) + Math.sin(t * flapRate - 0.3) * 0.015 * awake, 0),
+    mul(mRY(Math.sin(t * 1.4) * 0.18 * awake - 0.3 * sleep), mRZ(mix(-0.34, -0.5) + Math.sin(t * 1.9) * 0.06 * awake))
+  ));
+  const skull = mul(headM, mS(0.17, 0.155, 0.148));
+  setMainStyle(4, SP_HEAD_A, SP_HEAD_B, SP_STREAK, 3.1, 0, 0, 1, 1, 2);
+  drawGeo(sphereGeo, skull);
+  hairOn(headHairs, skull, {len: .03, col: CREAM, alpha: .3});
+
+  /* dark glossy eyes */
+  drawEye(headM, 0.095, 0.025, 0.112, 0.029, SP_BROW);
+  drawEye(headM, 0.095, 0.025, -0.112, 0.029, SP_BROW);
+
+  /* conical upper & lower beak (slightly chirping) */
+  const chirpOpen = Math.max(0, Math.sin(t * 3.8)) * 0.10 * awake;
+  setMainStyle(5, SP_BEAK_A, SP_BEAK_B, SP_BEAK_A, 0);
+  drawGeo(beakGeo, mul(headM, mul(mT(0.135, 0.005, 0), mul(mRZ(0.08 * awake + chirpOpen), mS(0.19, 0.16, 0.16)))));
+  drawGeo(beakGeo, mul(headM, mul(mT(0.135, -0.015, 0), mul(mRZ(-0.08 * awake - chirpOpen), mS(0.16, 0.13, 0.13)))));
+
+  /* fanned tail feathers */
+  const tailRoot = mul(root, mul(mT(-0.34, 0.06, 0), mRZ(-0.22 + flapLag * 0.14)));
+  for (let i = -3; i <= 3; i++) {
+    const spread = i * 0.14;
+    const m = mul(tailRoot, mul(mRY(Math.PI + spread), mul(mRZ(0.08), mS(0.50 - Math.abs(i)*0.03, 1, 0.65))));
+    setMainStyle(2, SP_FEATH_A, SP_FEATH_B, SP_FEATH_C, i * 1.7, -0.12, 0.03, 1);
+    feather(m, -0.12, 0.03, CREAM);
+  }
+
+  /* two articulated flapping wings (layered curved feathers!) */
+  for (const side of [-1, 1]) {
+    const wingAngle = 0.42 * awake + flap * 0.68;
+    const wingSweep = (-0.12 + Math.cos(t * flapRate) * 0.22) * awake;
+    const fold = -side * Math.PI * 0.5 * sleep;   /* turns each blade on edge */
+    const shoulder = mul(root, mul(
+      mT(0.08, 0.10, side * 0.17),
+      mul(mRY(side * wingSweep), mul(mRX(-side * wingAngle), mRZ(mix(0.15, -0.08))))
+    ));
+    /* primary & secondary feathers fanning out */
+    const nFeath = 9;
+    for (let i = 0; i < nFeath; i++) {
+      const k = i / (nFeath - 1);
+      const len = 0.56 + Math.sin(k * Math.PI) * 0.42;
+      const lag = Math.sin(t * flapRate - 0.35 - k * 0.32) * 0.16 * awake;
+      const fm = mul(shoulder, mul(
+        mT(mix(0.12 - k * 0.22, 0.08 - k * 0.06), mix(0.015 - k * 0.012, 0.03 - k * 0.11), side * mix(0.04, 0.07 - k * 0.012)),
+        mul(mRY(Math.PI + side * mix(1.5 - k * 1.3, -0.12)), mul(mRZ(lag), mul(mRX(fold), mS(mix(len, 0.5 - k * 0.08), 1, (0.92 - k * 0.18) * mix(1, 0.7)))))
+      ));
+      setMainStyle(2, SP_FEATH_A, SP_FEATH_B, SP_FEATH_C, i * 2.3 + side, -0.18 - k * 0.10, 0.05, 1);
+      feather(fm, -0.18 - k * 0.10, 0.05, CREAM);
+    }
+
+    /* short covert feathers; their pale tips make the wing bar */
+    for (let i = 0; i < 6; i++) {
+      const k = i / 5;
+      const cm = mul(shoulder, mul(mT(mix(0.11 - k * 0.16, 0.09 - k * 0.04), mix(0.045 - k * 0.004, 0.07 - k * 0.09), side * mix(0.03, 0.085)),
+        mul(mRY(Math.PI + side * mix(1.45 - k * 1.2, -0.1)), mul(mRX(fold), mS(mix(0.34 + Math.sin(k * Math.PI) * 0.08, 0.28), 1, mix(0.8, 0.55))))));
+      setMainStyle(2, SP_FEATH_B, SP_BACK, [0.96, 0.90, 0.76], i * 3.1 + side, -0.1, 0.05, 1);
+      feather(cm, -0.1, 0.05, CREAM);
+    }
+  }
+}
+
+/* ---------- draw a Happy Chick ---------- */
+function drawChick(x, y, z, phase, scale, t) {
+  const awake = 1 - sleep;
+  const hop = Math.abs(Math.sin(t * 3.2 + phase)) * 0.055 * awake - 0.02 * sleep;
+  const droop = Math.sin(phase * 1.7 + 0.6);   /* each chick slumps its own way */
+  const breath = 1 + Math.sin(t * 2.1 + phase) * 0.035 * sleep;
+  const tilt = Math.sin(t * 2.7 + phase) * 0.12 * awake + droop * 0.14 * sleep;
+  const root = mul(mT(x, y + hop, z), mul(mRY(Math.atan2(z - 0.08, -0.66 - x) + Math.sin(t * 1.3 + phase) * 0.22 * awake), mRZ(tilt)));
+  const s = scale;
+
+  /* fluffy little round body */
+  setMainStyle(4, CH_BODY_A, CH_BODY_B, CH_STREAK, phase + 2);
+  const chickBody = mul(root, mS(0.155*s, 0.145*s*breath, 0.145*s*breath));
+  drawGeo(sphereGeo, chickBody);
+  hairOn(bodyHairs, chickBody, {len: .05*s, col: [1.0, 0.84, 0.45], alpha: .3});
+
+  /* tiny fluttering happy wing buds */
+  const wFlap = Math.sin(t * 10 + phase) * 0.45;
+  for (const side of [-1, 1]) {
+    const wm = mul(root, mul(mT(0, 0.01, side * 0.12*s), mul(mRX(-side * mix(0.5 + wFlap, 1.25)), mS(0.11*s, 0.032*s, 0.08*s))));
+    setMainStyle(4, CH_STREAK, CH_BODY_A, CH_BODY_B, phase + side);
+    drawGeo(sphereGeo, wm);
+  }
+
+  /* oversized cute head looking UP toward mother */
+  const headM = mul(root, mul(mT(mix(0.06, 0.085)*s, mix(0.14, 0.11)*s, 0),
+    mul(mRX(droop * 0.3 * sleep), mRZ(mix(0.48 + Math.sin(t * 4.5 + phase) * 0.09, -0.28)))));
+  setMainStyle(4, CH_BODY_A, CH_BODY_B, CH_STREAK, phase + 5);
+  const chickHead = mul(headM, mS(0.125*s, 0.118*s, 0.118*s));
+  drawGeo(sphereGeo, chickHead);
+  hairOn(headHairs, chickHead, {len: .04*s, col: [1.0, 0.84, 0.45], alpha: .3});
+
+  /* bright happy eyes */
+  drawEye(headM, 0.068*s, 0.025*s, 0.088*s, 0.025*s, CH_BODY_A);
+  drawEye(headM, 0.068*s, 0.025*s, -0.088*s, 0.025*s, CH_BODY_A);
+
+  /* wide-open happy golden gaping beak chirping eagerly! */
+  const gape = (0.28 + 0.22 * (0.5 + 0.5 * Math.sin(t * 5.2 + phase))) * awake;
+  setMainStyle(5, CH_BEAK_A, CH_BEAK_B, CH_BEAK_A, 0);
+  drawGeo(beakGeo, mul(headM, mul(mT(0.09*s, 0.01*s, 0), mul(mRZ(gape), mS(0.145*s, 0.135*s, 0.135*s)))));
+  drawGeo(beakGeo, mul(headM, mul(mT(0.09*s, -0.01*s, 0), mul(mRZ(-gape * 0.9), mS(0.13*s, 0.125*s, 0.125*s)))));
+
+}
+
+/* ---------- main render loop ---------- */
+function frame(ms) {
+  const t = ms / 1000;
+  const dt = Math.min(0.1, t - last); last = t;
+  nap = Math.min(1, Math.max(0, nap + (sleeping ? dt : -dt) / 2.5));
+  sleep = nap * nap * (3 - 2 * nap);
+
+  const dpr = Math.min(2, devicePixelRatio || 1);
+  const w = Math.round(cv.clientWidth * dpr), h = Math.round(cv.clientHeight * dpr);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  gl.viewport(0, 0, w, h);
+
+  /* smoothly blend mood palette */
+  const dst = MOODS[targetMood];
+  for (const k in mood) {
+    if (Array.isArray(mood[k])) {
+      for (let i = 0; i < mood[k].length; i++) mood[k][i] += (dst[k][i] - mood[k][i]) * 0.045;
+    } else {
+      mood[k] += (dst[k] - mood[k]) * 0.045;
+    }
+  }
+
+  const aspect = w / h;
+  const dist = 3.8 * zoom * Math.max(1, Math.pow(1.25 / aspect, 0.68));
+  const {vp, eye} = camera(yaw + Math.sin(t * 0.14) * 0.16, pitch + Math.sin(t * 0.21) * 0.025, dist, aspect);
+
+  /* 1. sky backdrop */
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.depthMask(true);
+  gl.useProgram(Sky.p);
+  gl.uniform3fv(Sky.u.uSkyTop, mood.skyTop);
+  gl.uniform3fv(Sky.u.uSkyMid, mood.skyMid);
+  gl.uniform3fv(Sky.u.uSkyBot, mood.skyBot);
+  gl.uniform3fv(Sky.u.uSunCol, mood.sunCol);
+  gl.uniform1f(Sky.u.uTime, t);
+  gl.uniform1f(Sky.u.uStars, mood.stars);
+  gl.uniform1f(Sky.u.uAspect, aspect);
+  bindAttr(skyBuf, Sky.attr.a);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+  /* 2. solid 3D scene */
+  gl.enable(gl.DEPTH_TEST); gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(Main.p);
+  gl.uniformMatrix4fv(Main.u.uVP, false, vp);
+  gl.uniform3fv(Main.u.uEye, eye);
+  gl.uniform3fv(Main.u.uSunDir, mood.sunDir);
+  gl.uniform3fv(Main.u.uSunCol, mood.sunCol);
+  gl.uniform3fv(Main.u.uAmb, mood.amb);
+  gl.uniform3fv(Main.u.uRim, mood.rim);
+  gl.uniform1f(Main.u.uTime, t);
+
+  /* tree branches */
+  setMainStyle(0, COL_BARK_A, COL_BARK_B, COL_MOSS, 1.0);
+  drawGeo(mainBranch, ident());
+  drawGeo(forkLeft, ident());
+  drawGeo(forkRight, ident());
+  drawGeo(forkTwig, ident());
+
+  /* woven nest & jutting twigs */
+  const nestM = mT(0, 0.08, 0);
+  setMainStyle(1, COL_NEST_A, COL_NEST_B, COL_NEST_C, 2.2);
+  drawGeo(nestBowlGeo, nestM);
+  for (const tw of twigs) {
+    setMainStyle(1, COL_NEST_A, COL_NEST_B, COL_NEST_C, tw.seed);
+    drawGeo(tw.mesh, nestM);
+  }
+
+  /* translucent swaying leaves */
+  for (const lf of leaves) {
+    setMainStyle(3, mood.leafA, mood.leafB, mood.leafC, lf.seed, -0.06, -0.04, 1);
+    const lm = mul(mT(lf.x, lf.y, lf.z), mul(mRY(lf.ry), mul(mRZ(lf.rz), mul(mRX(lf.rx), mS(lf.s, 1, lf.s)))));
+    drawGeo(leafGeo, lm);
+  }
+
+  /* mother sparrow & 3 happy chicks */
+  fringe = [];
+  const flapRate = 9.2;
+  drawMother(t, flapRate);
+  for (const [cx, cy, cz, ph, sc] of chickPositions) {
+    drawChick(cx, cy, cz, ph, sc, t);
+  }
+
+  /* 3. additive glowing fuzz, pollen/fireflies, wind streaks, chirp sparkles */
+  gl.disableVertexAttribArray(Main.attr.aNrm);
+  gl.disableVertexAttribArray(Main.attr.aUV);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE); gl.depthMask(false);
+
+  gl.useProgram(Hair.p);
+  gl.uniformMatrix4fv(Hair.u.uVP, false, vp);
+  gl.uniform1f(Hair.u.uTime, t);
+  for (const q of fringe) {
+    gl.uniformMatrix4fv(Hair.u.uM, false, q.M);
+    gl.uniform1f(Hair.u.uMode, q.mode); gl.uniform1f(Hair.u.uBody, q.body);
+    gl.uniform1f(Hair.u.uBend, q.bend); gl.uniform1f(Hair.u.uCup, q.cup);
+    gl.uniform1f(Hair.u.uLen, q.len); gl.uniform1f(Hair.u.uAlpha, q.alpha);
+    gl.uniform3fv(Hair.u.uCol, q.col);
+    bindAttr(q.buf, Hair.attr.a);
+    gl.drawArrays(gl.LINES, 0, q.buf.n);
+  }
+
+  gl.useProgram(Fx.p);
+  gl.uniformMatrix4fv(Fx.u.uVP, false, vp);
+  gl.uniform1f(Fx.u.uTime, t);
+  gl.uniform1f(Fx.u.uSleep, sleep);
+  gl.uniform1f(Fx.u.uAspect, aspect);
+  gl.uniform3fv(Fx.u.uCol, mood.fxCol);
+
+  /* floating pollen / fireflies */
+  gl.uniform1f(Fx.u.uMode, 0);
+  gl.uniform1f(Fx.u.uPx, h * 0.038);
+  bindAttr(pollenBuf, Fx.attr.a);
+  gl.drawArrays(gl.POINTS, 0, pollenBuf.n);
+
+  /* breeze streaks */
+  gl.uniform1f(Fx.u.uMode, 1);
+  bindAttr(streakBuf, Fx.attr.a);
+  gl.drawArrays(gl.LINES, 0, streakBuf.n);
+
+  /* happy rising chirp sparkles above the 3 chicks */
+  gl.uniform1f(Fx.u.uMode, 2);
+  gl.uniform1f(Fx.u.uPx, h * 0.032);
+  bindAttr(chirpBuf, Fx.attr.a);
+  gl.drawArrays(gl.POINTS, 0, chirpBuf.n);
+
+  gl.uniform1f(Fx.u.uMode, 3);
+  bindAttr(zzzBuf, Fx.attr.a);
+  gl.drawArrays(gl.TRIANGLES, 0, zzzBuf.n);
+
+  gl.depthMask(true);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
