@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Paper Dragon</title>
+<meta name="claude:search" content="An animated 3D origami dragon folded from red and gold paper, drawn entirely in code. It rests on a rock, takes off, flies over folded paper mountains under a moon, and lands again. Press Take off or Land, drag to look around, zoom, and switch camera.">
+<style>
+  html,body{margin:0;height:100%;background:#141233;overflow:hidden}
+  canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+  canvas:active{cursor:grabbing}
+  #bar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;gap:6px;white-space:nowrap;
+       padding:6px;border-radius:999px;background:rgba(12,10,32,.6);font:13px system-ui,sans-serif;color:#fbf1e2}
+  button{border:0;cursor:pointer;font:inherit;color:inherit;background:none;padding:7px 14px;border-radius:999px}
+  #fly{background:#c9262b;min-width:92px}
+  #fly:disabled{opacity:.6;cursor:default}
+  #err{position:fixed;inset:0;display:none;place-content:center;color:#eee;font:15px system-ui;text-align:center;padding:24px}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Animated origami dragon that takes off, flies and lands"></canvas>
+<div id="bar">
+  <button id="fly">Take off</button>
+  <button id="cam">Wide view</button>
+</div>
+<div id="err">This animation needs WebGL, which this browser has turned off or doesn't support.</div>
+<script>
+(() => {
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl', {antialias: true, alpha: false});
+if (!gl || !gl.getExtension('OES_standard_derivatives')) { document.getElementById('err').style.display = 'grid'; return; }
+
+/* ====================================================================== shaders */
+const COMMON = `
+float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+const vec3 MOON=vec3(-.42,.50,-.76);
+vec3 sky(vec3 d){
+  float y=d.y;
+  vec3 c=mix(vec3(.93,.52,.42),vec3(.43,.25,.48),smoothstep(-.02,.17,y));
+  c=mix(c,vec3(.075,.065,.20),smoothstep(.12,.62,y));
+  float s=max(dot(d,normalize(MOON)),0.);
+  c+=vec3(1.,.78,.6)*pow(s,18.)*.30;
+  return c;
+}
+`;
+const paperVS = `
+uniform mat4 uVP; uniform vec3 uOff;
+attribute vec3 aPos,aNrm,aFront,aBack,aBary,aUV;   /* aUV.z: 0 paper, 1 patterned wing, 2 ground, 3 glint */
+varying vec3 vN,vP,vF,vB,vBary,vUV;
+void main(){
+  vec3 p=aPos+uOff;
+  vN=aNrm; vP=p; vF=aFront; vB=aBack; vBary=aBary; vUV=aUV;
+  gl_Position=uVP*vec4(p,1.);
+}`;
+const paperFS = `#extension GL_OES_standard_derivatives : enable
+precision highp float;` + COMMON + `
+uniform vec3 uEye; uniform vec4 uShadow; uniform vec2 uDir;
+varying vec3 vN,vP,vF,vB,vBary,vUV;
+void main(){
+  vec3 V=normalize(uEye-vP), n=normalize(vN);
+  if(dot(n,V)<0.) n=-n;
+  vec3 col=gl_FrontFacing?vF:vB;
+  float kind=vUV.z;
+  if(abs(kind-1.)<.5){                 /* washi print of overlapping waves in gold */
+    vec2 g=vUV.xy*3.1; float row=floor(g.y*2.);
+    vec2 c=vec2(fract(g.x+.5*mod(row,2.))-.5, fract(g.y*2.)*.5);
+    float r=length(c);
+    float ring=smoothstep(.55,.8,sin(r*46.))*step(r,.52);
+    col=mix(col,gl_FrontFacing?vec3(1.,.70,.24):vec3(.80,.16,.10),ring*.55);
+  }
+  /* paper fibres */
+  float fib=noise(vUV.xy*vec2(55.,13.))*.6+noise(vUV.xy*vec2(17.,71.)+4.)*.4;
+  col*=.90+.20*fib;
+  /* folded creases: a bright ridge with a soft shade beside it */
+  vec3 w=fwidth(vBary);
+  vec3 line=smoothstep(vec3(0.),w*1.5,vBary), band=smoothstep(vec3(0.),w*9.,vBary);
+  float edge=1.-min(min(line.x,line.y),line.z), near=1.-min(min(band.x,band.y),band.z);
+  float crease=kind>1.5&&kind<2.5?.35:1.;
+  col*=1.-.13*near*crease;
+  vec3 L=normalize(MOON), K=normalize(vec3(.45,.65,.62));   /* moon behind, warm lamp in front */
+  float k=max(dot(n,K),0.), m=dot(n,L);
+  vec3 c=col*(mix(vec3(.21,.16,.30),vec3(.34,.33,.52),n.y*.5+.5)+vec3(1.02,.88,.74)*k*.92+vec3(.45,.55,.95)*max(m,0.)*.45);
+  if(kind<1.5) c+=col*vec3(1.,.6,.4)*max(-m,0.)*.30;       /* light glowing through thin paper */
+  c+=vec3(1.,.93,.8)*edge*.24*crease;
+  c+=vec3(.9,.55,.6)*pow(1.-max(dot(n,V),0.),3.)*.20*step(kind,1.5);
+  if(kind>2.5) c=col*(1.1+pow(max(dot(n,normalize(K+V)),0.),30.)*1.5);
+  if(kind>1.5 && kind<2.5){            /* soft shadow of the dragon */
+    vec2 q=vP.xz-uShadow.xy;
+    q=vec2(dot(q,uDir), dot(q,vec2(-uDir.y,uDir.x)));
+    float s=exp(-dot(q/vec2(1.9,1.+uShadow.z),q/vec2(1.9,1.+uShadow.z))*1.3);
+    c*=1.-s*uShadow.w;
+  }
+  vec3 d=vP-uEye; float l=length(d);
+  c=mix(c,sky(normalize(vec3(d.x,max(d.y,0.)*.3+l*.001,d.z))),(1.-exp(-max(l-22.,0.)*.016)));
+  gl_FragColor=vec4(c,1.);
+}`;
+const skyVS = `attribute vec3 aPos; varying vec2 vQ; void main(){vQ=aPos.xy; gl_Position=vec4(aPos.xy,0.,1.);}`;
+const skyFS = `precision highp float;` + COMMON + `
+uniform vec3 uR,uU,uF; uniform vec2 uLens; uniform float uTime; varying vec2 vQ;
+void main(){
+  vec3 d=normalize(uF+uR*vQ.x*uLens.x+uU*vQ.y*uLens.y);
+  vec3 c=sky(d);
+  vec3 M=normalize(MOON);
+  float a=length(d-M);
+  float disc=1.-smoothstep(.062,.065,a);
+  vec3 q=d-M;
+  c=mix(c,vec3(1.,.93,.80)*(.9+.12*noise(q.xy*120.))-vec3(.07)*noise(q.xy*40.+3.),disc);
+  c+=vec3(1.,.8,.65)*exp(-a*17.)*.28*(1.-disc);
+  vec2 s=vec2(atan(d.x,-d.z),d.y)*95.;
+  float h=hash(floor(s));
+  float star=step(.975,h)*(1.-smoothstep(.05,.2,length(fract(s)-.5)))*(.6+.4*sin(uTime*2.+h*90.));
+  c+=vec3(.95,.92,1.)*star*smoothstep(.12,.4,d.y)*(1.-disc);
+  gl_FragColor=vec4(c,1.);
+}`;
+
+const NAMES = ['aPos', 'aNrm', 'aFront', 'aBack', 'aBary', 'aUV'];
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [t, src] of [[gl.VERTEX_SHADER, 'precision highp float;' + vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(t);
+    gl.shaderSource(sh, src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  }
+  NAMES.forEach((n, i) => gl.bindAttribLocation(p, i, n));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(p, i).name; u[name] = gl.getUniformLocation(p, name); }
+  return {p, u};
+}
+const Paper = program(paperVS, paperFS), Sky = program(skyVS, skyFS);
+
+/* ====================================================================== maths */
+let seed = 5;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const rr = (a, b) => a + rnd() * (b - a);
+const add = (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const mul = (a, s) => [a[0]*s, a[1]*s, a[2]*s];
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const norm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; };
+const lerp = (a, b, t) => a + (b - a) * t;
+const lerp3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+function mm(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  return o;
+}
+
+/* ====================================================================== paper triangles */
+const STRIDE = 18;
+function Sheet(maxTris) {
+  const data = new Float32Array(maxTris * 3 * STRIDE), buf = gl.createBuffer();
+  const s = {
+    n: 0, xf: p => p,
+    tri(a, b, c, front, back = front, kind = 0, uv) {
+      const A = s.xf(a), B = s.xf(b), C = s.xf(c), n = norm(cross(sub(B, A), sub(C, A)));
+      if (!uv) { const e = Math.hypot(...sub(b, a)), f = Math.hypot(...sub(c, a)); uv = [[0, 0], [e, 0], [f * .4, f * .9]]; }
+      [A, B, C].forEach((p, i) => {
+        const o = s.n++ * STRIDE;
+        data.set(p, o); data.set(n, o + 3); data.set(front, o + 6); data.set(back, o + 9);
+        data.set([i === 0 ? 1 : 0, i === 1 ? 1 : 0, i === 2 ? 1 : 0], o + 12);
+        data.set([uv[i][0], uv[i][1], kind], o + 15);
+      });
+    },
+    quad(a, b, c, d, f, bk, kind) { s.tri(a, b, c, f, bk, kind); s.tri(a, c, d, f, bk, kind); },
+    upload(usage) { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, s.n * STRIDE), usage); },
+    draw() {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      for (let i = 0; i < 6; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 3, gl.FLOAT, false, STRIDE * 4, i * 12); }
+      gl.drawArrays(gl.TRIANGLES, 0, s.n);
+    },
+  };
+  return s;
+}
+const world = Sheet(9000), clouds = Sheet(600), live = Sheet(3000);
+const shade = (c, k) => [c[0]*k, c[1]*k, c[2]*k];
+
+/* ---------- folded-paper scenery ---------- */
+const CENTER = [0, 0, -13], RADIUS = 13, PERCH_Y = 1.5;
+(() => {
+  const S = world;
+  /* crumpled ground */
+  const N = 46, size = 150, G = [];
+  for (let i = 0; i <= N; i++) { G.push([]); for (let j = 0; j <= N; j++) {
+    const x = CENTER[0] - size/2 + size * i / N + rr(-1.1, 1.1), z = CENTER[2] - size/2 + size * j / N + rr(-1.1, 1.1);
+    G[i].push([x, rr(-.45, .12) - (Math.hypot(x - 9, z + 8) < 7 ? .8 : 0), z]);
+  } }
+  const meadow = [[.20,.42,.36], [.24,.47,.38], [.17,.36,.36], [.30,.48,.34]];
+  for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+    const c = () => meadow[Math.floor(rnd() * meadow.length)];
+    S.tri(G[i][j], G[i][j+1], G[i+1][j], c(), undefined, 2);
+    S.tri(G[i+1][j], G[i][j+1], G[i+1][j+1], c(), undefined, 2);
+  }
+  /* blue paper pond */
+  const pond = [9, -.5, -8];
+  for (let i = 0; i < 18; i++) {
+    const p = k => { const a = k / 18 * 6.28318; return [pond[0] + Math.cos(a) * (7 + Math.sin(k * 2.7)), -.5 + (k % 2) * .03, pond[2] + Math.sin(a) * (6 + Math.cos(k * 1.9))]; };
+    S.tri(pond, p(i + 1), p(i), shade([.20,.38,.68], .9 + (i % 2) * .22), undefined, 2);
+  }
+  /* mountains with pleated slopes and white folded caps */
+  const peak = (x, z, r, h, col, snow) => {
+    const n = 9, top = [x + rr(-1, 1), h, z + rr(-1, 1)], base = [], cap = [];
+    for (let i = 0; i < n; i++) {
+      const a = i / n * 6.28318 + rr(-.15, .15), rad = r * (i % 2 ? .68 : 1.08);
+      base.push([x + Math.cos(a) * rad, -.8, z + Math.sin(a) * rad]);
+      cap.push(lerp3(base[i], top, (i % 2 ? .55 : .72) + rr(-.04, .04)));
+    }
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      S.tri(base[i], cap[i], base[j], col); S.tri(base[j], cap[i], cap[j], col);
+      S.tri(cap[i], top, cap[j], snow ? [.90,.87,.92] : shade(col, 1.15));
+    }
+  };
+  for (let i = 0; i < 17; i++) {
+    const a = i / 17 * 6.28318 + rr(-.12, .12), d = rr(36, 45);
+    peak(CENTER[0] + Math.cos(a) * d, CENTER[2] + Math.sin(a) * d, rr(7, 11), rr(7, 13), [[.27,.25,.50], [.35,.26,.50], [.18,.30,.46]][i % 3], i % 2 === 0);
+  }
+  for (let i = 0; i < 20; i++) {
+    const a = i / 20 * 6.28318 + rr(-.1, .1), d = rr(52, 64);
+    peak(CENTER[0] + Math.cos(a) * d, CENTER[2] + Math.sin(a) * d, rr(10, 15), rr(13, 22), [.30,.24,.46], true);
+  }
+  /* folded pine trees */
+  const pine = (x, z, h) => {
+    const green = [[.10,.36,.30], [.15,.44,.30], [.08,.30,.34]][Math.floor(rnd() * 3)];
+    for (let k = 0; k < 3; k++) {
+      const y = h * (.12 + k * .25), r = h * (.30 - k * .065), top = [x, y + h * .42, z], turn = rr(0, 6);
+      for (let i = 0; i < 6; i++) {
+        const p = q => { const a = turn + q / 6 * 6.28318; return [x + Math.cos(a) * r * (q % 2 ? .7 : 1.1), y + (q % 2 ? h * .04 : -h * .02), z + Math.sin(a) * r * (q % 2 ? .7 : 1.1)]; };
+        S.tri(p(i), top, p(i + 1), green);
+      }
+    }
+    for (let i = 0; i < 3; i++) {
+      const p = q => [x + Math.cos(q * 2.094) * h * .05, -.4, z + Math.sin(q * 2.094) * h * .05];
+      S.quad(p(i), add(p(i), [0, h * .25 + .4, 0]), add(p(i + 1), [0, h * .25 + .4, 0]), p(i + 1), [.35,.2,.16]);
+    }
+  };
+  for (let done = 0; done < 75;) {
+    const x = CENTER[0] + rr(-34, 34), z = CENTER[2] + rr(-32, 32);
+    const d = Math.hypot(x - CENTER[0], z - CENTER[2]);
+    if (d > 33 || Math.abs(d - RADIUS) < 3 && z > -6 || Math.hypot(x, z) < 8 || Math.hypot(x - 9, z + 8) < 8.5 || (z > 0 && Math.abs(x) < 12)) continue;
+    pine(x, z, rr(1.6, 4)); done++;
+  }
+  for (const [x, z, h] of [[-9.5, 2, 3.4], [-11, -1.5, 4.6], [-8, -4, 2.6], [10, 1.5, 3], [12, -1, 4.2]]) pine(x, z, h);
+  /* the rock it lands on: flat folded top */
+  const n = 14, top = [], mid = [], foot = [];
+  for (let i = 0; i < n; i++) {
+    const a = i / n * 6.28318, jag = i % 2 ? .86 : 1.05;
+    top.push([Math.cos(a) * 3.1 * jag, PERCH_Y, Math.sin(a) * 2.3 * jag]);
+    mid.push([Math.cos(a + .2) * 3.8 * jag, rr(.55, .95), Math.sin(a + .2) * 2.9 * jag]);
+    foot.push([Math.cos(a) * 4.3 * jag, -.5, Math.sin(a) * 3.4 * jag]);
+  }
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n, stone = shade([.46,.42,.55], rr(.8, 1.15));
+    S.tri([0, PERCH_Y, 0], top[j], top[i], shade([.55,.50,.60], rr(.9, 1.1)), undefined, 2);
+    S.tri(top[i], top[j], mid[i], stone); S.tri(mid[i], top[j], mid[j], shade(stone, .85));
+    S.tri(mid[i], mid[j], foot[i], shade(stone, .7)); S.tri(foot[i], mid[j], foot[j], shade(stone, .82));
+  }
+  /* little paper flowers */
+  for (let k = 0; k < 90; k++) {
+    let x = rr(-16, 16), z = rr(-6, 10);
+    if (Math.hypot(x / 4.6, z / 3.8) < 1) continue;
+    const c = [[.96,.56,.66], [.98,.80,.35], [.93,.90,.95], [.90,.36,.40]][k % 4], o = [x, .12, z], r = rr(.14, .26);
+    for (let i = 0; i < 5; i++) {
+      const p = q => [x + Math.cos(q * 1.2566) * r, .12 + r * .45, z + Math.sin(q * 1.2566) * r];
+      const tip = [x + Math.cos((i + .5) * 1.2566) * r * 1.35, .12 + r * .7, z + Math.sin((i + .5) * 1.2566) * r * 1.35];
+      S.tri(o, p(i), tip, c); S.tri(o, tip, p(i + 1), shade(c, .82));
+    }
+  }
+  S.upload(gl.STATIC_DRAW);
+  /* folded clouds */
+  for (let k = 0; k < 11; k++) {
+    const a = k / 11 * 6.28318, d = rr(24, 34), o = [CENTER[0] + Math.cos(a) * d, rr(10, 17), CENTER[2] + Math.sin(a) * d];
+    for (let b = 0; b < 3; b++) {
+      const c = add(o, [(b - 1) * 1.9, b === 1 ? .6 : 0, rr(-.5, .5)]), r = b === 1 ? 1.9 : 1.3;
+      for (let i = 0; i < 8; i++) {
+        const p = q => { const t = q / 8 * 6.28318; return add(c, [Math.cos(t) * r * 1.3, Math.sin(t) * r * (Math.sin(t) > 0 ? .62 : .2), 0]); };
+        clouds.tri(add(c, [0, 0, .5]), p(i), p(i + 1), [.66,.55,.74]);
+      }
+    }
+  }
+  clouds.upload(gl.STATIC_DRAW);
+})();
+
+/* ====================================================================== the dragon */
+const RED = [.82,.075,.09], DEEP = [.55,.03,.10], GOLD = [.98,.66,.16], CREAM = [.98,.85,.58], IVORY = [1,.93,.76];
+
+/* rings of points joined by folded facets; the diagonals alternate like real creases */
+function loft(S, rings, colors) {
+  for (let i = 0; i < rings.length - 1; i++) {
+    const A = rings[i], B = rings[i+1], n = A.length;
+    for (let j = 0; j < n; j++) {
+      const k = (j + 1) % n, c = colors(j, i);
+      if ((i + j) % 2) { S.tri(A[j], B[j], A[k], c); S.tri(A[k], B[j], B[k], shade(c, .9)); }
+      else { S.tri(A[j], B[j], B[k], c); S.tri(A[j], B[k], A[k], shade(c, .9)); }
+    }
+  }
+}
+/* a chain of joints given (pitch, yaw, length) per segment */
+function chain(start, segs) {
+  const pts = [start], frames = [];
+  let p = start;
+  for (const [pitch, yaw, len] of segs) {
+    const f = [Math.cos(pitch) * Math.cos(yaw), Math.sin(pitch), Math.cos(pitch) * Math.sin(yaw)];
+    const r = norm(cross(f, [0, 1, 0])), u = cross(r, f);
+    frames.push({f, r, u}); p = add(p, mul(f, len)); pts.push(p);
+  }
+  frames.push(frames[frames.length - 1]);
+  return {pts, frames};
+}
+const diamond = (p, fr, w, h) => [add(p, mul(fr.u, h)), add(p, mul(fr.r, w)), add(p, mul(fr.u, -h * .85)), add(p, mul(fr.r, -w))];
+function fin(S, base, fr, h, len) {                    /* a single folded spine plate */
+  const tip = add(base, add(mul(fr.u, h), mul(fr.f, -len * .75)));
+  S.tri(add(base, mul(fr.f, len * .5)), tip, add(base, add(mul(fr.r, .035), mul(fr.u, -.05))), GOLD);
+  S.tri(add(base, add(mul(fr.r, -.035), mul(fr.u, -.05))), tip, add(base, mul(fr.f, len * .5)), shade(GOLD, .82));
+}
+function spike(S, a, b, w, col) {                      /* long thin folded point from a to b */
+  const f = norm(sub(b, a)), r = norm(cross(f, Math.abs(f[1]) < .9 ? [0, 1, 0] : [1, 0, 0])), u = cross(r, f);
+  const q = [add(a, mul(u, w)), add(a, mul(r, w)), add(a, mul(u, -w * .5)), add(a, mul(r, -w))];
+  for (let i = 0; i < 4; i++) S.tri(q[i], b, q[(i + 1) % 4], shade(col, i % 2 ? .82 : 1));
+}
+
+/* two-bone leg reaching for a foot target, then three claws */
+function leg(S, hip, foot, bend, side, thick, claw) {
+  const d = sub(foot, hip), L = .78, dist = clamp(Math.hypot(d[0], d[1]), .15, L * 1.98);
+  const base = Math.atan2(d[1], d[0]), k = Math.acos(dist / (2 * L));
+  const knee = [hip[0] + Math.cos(base + k * bend) * L, hip[1] + Math.sin(base + k * bend) * L, (hip[2] + foot[2]) / 2 + side * .12];
+  const ankle = [hip[0] + Math.cos(base) * dist, hip[1] + Math.sin(base) * dist, foot[2]];
+  const limb = (a, b, w0, w1, col) => {
+    const f = norm(sub(b, a)), r = norm(cross(f, [0, 0, 1])), u = cross(r, f);
+    const ring = (p, w) => [add(p, mul(r, w)), add(p, mul(u, w * .75)), add(p, mul(r, -w)), add(p, mul(u, -w * .75))];
+    loft(S, [ring(a, w0), ring(lerp3(a, b, .3), (w0 + w1) * .62), ring(b, w1)], j => j % 2 ? shade(col, .82) : col);
+  };
+  limb(hip, knee, thick, thick * .55, RED);
+  limb(knee, ankle, thick * .62, thick * .3, DEEP);
+  for (const t of [-1, 0, 1]) spike(S, ankle, add(ankle, [claw[0], claw[1], t * .18]), .07, t ? GOLD : CREAM);
+  spike(S, ankle, add(ankle, [-claw[0] * .5, claw[1] * .6, 0]), .05, GOLD);
+}
+
+/* wing outline, spread flat (x forward, z outward) and folded on the back (x, up, out) */
+const SPREAD = {S:[0,0], E:[.42,1.45], W:[.85,2.85], T1:[.25,5.5], T2:[-1.3,4.75], T3:[-2.15,3.35], T4:[-2.2,1.75], B:[-1.35,.06]};
+const FOLDED = {S:[0,0,0], E:[-.55,.75,.30], W:[.25,1.70,.42], T1:[-2.9,.95,.60], T2:[-2.75,.55,.55], T3:[-2.3,.28,.48], T4:[-1.8,.08,.36], B:[-1.35,-.02,.05]};
+function wing(S, side, shoulder, open, phase, amp, dihedral) {
+  const a1 = dihedral + amp * Math.sin(phase), a2 = a1 + amp * .55 * Math.sin(phase - .85), a3 = a2 + amp * .6 * Math.sin(phase - 1.6);
+  const bendY = z => {                                   /* the wing curls along its span */
+    let y = 0, o = 0;
+    for (const [from, to, a] of [[0, 1.45, a1], [1.45, 2.85, a2], [2.85, 9, a3]]) {
+      const len = clamp(z, from, to) - from; y += Math.sin(a) * len; o += Math.cos(a) * len;
+    }
+    return [y, o];
+  };
+  const P = {}, uv = {};
+  for (const key in SPREAD) {
+    const [x, z] = SPREAD[key], [y, o] = bendY(z), f = FOLDED[key];
+    P[key] = add(shoulder, [lerp(f[0], x, open), lerp(f[1], y, open), side * lerp(f[2], o, open)]);
+    uv[key] = [x * .5, z * .5];
+  }
+  const skin = (a, b, c, tone, ua, ub, uc) => {          /* top is red, underside gold */
+    const f = shade(RED, tone), g = shade(GOLD, tone);
+    if (side > 0) S.tri(a, c, b, f, g, 1, [ua, uc, ub]); else S.tri(a, b, c, f, g, 1, [ua, ub, uc]);
+  };
+  const panel = (k0, k1, k2) => {                        /* scalloped edge with a valley fold */
+    const mid = lerp3(lerp3(P[k1], P[k2], .5), P[k0], .2);
+    mid[1] -= .16 * open; mid[2] += side * .03 * (1 - open);
+    const um = [lerp((uv[k1][0] + uv[k2][0]) / 2, uv[k0][0], .2), lerp((uv[k1][1] + uv[k2][1]) / 2, uv[k0][1], .2)];
+    skin(P[k0], P[k1], mid, 1.06, uv[k0], uv[k1], um);
+    skin(P[k0], mid, P[k2], .80, uv[k0], um, uv[k2]);
+  };
+  panel('W', 'T1', 'T2'); panel('W', 'T2', 'T3'); panel('W', 'T3', 'T4'); panel('E', 'T4', 'B');
+  skin(P.W, P.T4, P.E, .92, uv.W, uv.T4, uv.E);
+  skin(P.S, P.E, P.B, 1, uv.S, uv.E, uv.B);
+  skin(P.S, P.W, P.E, .86, uv.S, uv.W, uv.E);
+  const up = [0, .035, 0], bone = (a, b, w) => spike(S, add(P[a], up), add(P[b], up), w, DEEP);
+  bone('S', 'E', .13); bone('E', 'W', .11); bone('W', 'T1', .085); bone('W', 'T2', .065); bone('W', 'T3', .06); bone('W', 'T4', .055);
+  spike(S, P.W, add(P.W, [.55, .28, 0]), .07, IVORY);     /* thumb claw */
+}
+
+function buildDragon(S, q, t) {
+  const g = 1 - q.air, breathe = Math.sin(t * 1.7) * .03 * g;
+  /* body */
+  const sections = [[1.15,.26,.34,-.22], [.62,.52,.56,-.52], [-.22,.45,.44,-.46], [-1.15,.27,.32,-.22]];
+  const rings = sections.map(([x, w, top, bot], i) => {
+    const b = i === 1 || i === 2 ? 1 + breathe : 1;
+    return [[x, top*b, 0], [x + .08, top*.3, w*.86*b], [x - .04, bot*.55, w*.7*b], [x + .05, bot*b, 0], [x - .04, bot*.55, -w*.7*b], [x + .08, top*.3, -w*.86*b]];
+  });
+  loft(S, rings, j => j === 2 || j === 3 ? GOLD : (j === 1 || j === 4 ? DEEP : RED));
+  const flat = {f:[1,0,0], u:[0,1,0], r:[0,0,1]};
+  [[.75,.52], [.2,.5], [-.35,.42], [-.9,.34]].forEach(([x, y], i) => fin(S, [x, y, 0], flat, .48 - i * .04, .42));
+
+  /* neck: a tall S when resting, stretched out in flight */
+  const rest = [.95, 1.25, .85, .05], wingP = [.42, .34, .12, -.18];
+  const look = Math.sin(t * .7) * g;
+  const neck = chain([1.05, .1, 0], rest.map((p, i) => [
+    lerp(wingP[i], p, g) - q.crouch * [.35, .25, .1, -.2][i] + Math.sin(q.phase - i * .7) * .07 * q.air + Math.sin(t * 1.7 - i * .5) * .025 * g,
+    look * .2 * i + Math.sin(t * 1.3 - i * .6) * .06 * q.air,
+    [.52, .5, .48, .42][i]]));
+  const nw = [.34, .25, .2, .17, .17];
+  loft(S, neck.pts.map((p, i) => diamond(p, neck.frames[i], nw[i] * .85, nw[i])), j => j === 1 || j === 2 ? GOLD : RED);
+  neck.pts.slice(1, 4).forEach((p, i) => fin(S, add(p, mul(neck.frames[i+1].u, nw[i+1] * .85)), neck.frames[i+1], .34 - i * .02, .34));
+
+  /* head */
+  const o = neck.pts[4], last = neck.frames[4];
+  const tilt = lerp(.1, -.28, g);
+  const f = norm(add(mul(last.f, Math.cos(tilt)), mul(last.u, Math.sin(tilt)))), r = last.r, u = cross(r, f);
+  const H = (x, y, z) => add(o, add(mul(f, x), add(mul(u, y), mul(r, z))));
+  const skull = [H(-.05,.24,0), H(0,.02,.27), H(-.05,-.14,0), H(0,.02,-.27)];
+  const brow = [H(.32,.25,0), H(.34,.03,.24), H(.3,-.05,0), H(.34,.03,-.24)];
+  const snout = [H(.92,.11,0), H(.94,0,.10), H(.9,-.03,0), H(.94,0,-.10)];
+  loft(S, [skull, brow, snout], (j, i) => j === 0 || j === 3 ? RED : DEEP);
+  S.tri(snout[0], H(1.08,.03,0), snout[1], GOLD); S.tri(snout[3], H(1.08,.03,0), snout[0], shade(GOLD, .85));
+  const open = q.jaw * .5 + .06;
+  const J = (x, y, z) => H(.12 + x * Math.cos(open) + y * Math.sin(open), -.1 - x * Math.sin(open) + y * Math.cos(open), z);
+  S.tri(J(0,0,.2), J(.78,0,0), J(.05,-.16,0), GOLD); S.tri(J(.05,-.16,0), J(.78,0,0), J(0,0,-.2), shade(GOLD, .82));
+  S.tri(J(0,0,.2), J(0,0,-.2), J(.78,0,0), [.45,.02,.08]);
+  for (const s of [-1, 1]) {
+    for (const x of [.5, .68]) spike(S, H(x, -.02, s * .14), H(x + .03, -.19, s * .12), .028, IVORY);
+    spike(S, H(.1, .2, s * .13), H(-.85, .72, s * .42), .085, IVORY);         /* horns */
+    spike(S, H(-.25, .42, s * .24), H(-.52, .80, s * .2), .04, IVORY);
+    S.tri(H(.05,.02,s*.25), H(-.55,.16,s*.55), H(-.02,-.11,s*.18), GOLD, RED);   /* cheek frills */
+    S.tri(H(.05,.02,s*.25), H(-.42,-.2,s*.5), H(-.02,-.11,s*.18), RED, GOLD);
+    S.tri(H(.20,.11,s*.285), H(.34,.17,s*.262), H(.46,.10,s*.25), [1,.85,.2], undefined, 3);
+    S.tri(H(.20,.11,s*.285), H(.46,.10,s*.25), H(.33,.06,s*.268), [1,.72,.1], undefined, 3);
+    S.tri(H(.33,.155,s*.292), H(.35,.11,s*.296), H(.32,.075,s*.289), [.04,0,0]);
+    S.tri(H(.12,.2,s*.25), H(.55,.2,s*.2), H(.1,.3,s*.12), DEEP);               /* brow ridge */
+    let w = H(.86, .02, s * .11);                                               /* whiskers */
+    for (let i = 1; i <= 6; i++) {
+      const next = add(H(.86 - i * .17, .02 + i * .015, s * (.11 + i * .11)), [0, Math.sin(t * 3 - i * .8 + s) * .035 * i, 0]);
+      spike(S, w, next, .028 * (1 - i / 8), CREAM); w = next;
+    }
+  }
+
+  /* tail: curls round the rock at rest, ripples in the air */
+  const curlP = [-.42,-.55,-.34,-.10,.02,.05,.22,.5,.75];
+  const tail = chain([-1.1, .05, 0], curlP.map((p, i) => [
+    lerp(Math.sin(q.phase - 1.2 - i * .62) * .13 - .02, p, g),
+    Math.PI + (Math.sin(t * 1.6 - i * .55) * .13 * q.air) + g * (i * .085 + Math.sin(t * .9 - i * .4) * .07),
+    .52 - i * .017]));
+  const tw = [.29,.24,.20,.17,.14,.115,.092,.072,.055,.038];
+  loft(S, tail.pts.map((p, i) => diamond(p, tail.frames[i], tw[i] * .9, tw[i])), j => j === 1 || j === 2 ? GOLD : RED);
+  for (let i = 0; i < 7; i++) {
+    const fr = tail.frames[i], back = {f: mul(fr.f, -1), r: fr.r, u: fr.u};
+    fin(S, add(tail.pts[i], mul(fr.u, tw[i] * .8)), back, .34 - i * .035, .34 - i * .022);
+  }
+  const e = tail.pts[9], tf = tail.frames[9];
+  const T = (x, y, z) => add(e, add(mul(tf.f, x), add(mul(tf.u, y), mul(tf.r, z))));
+  for (const s of [-1, 1]) {                                                    /* leaf-shaped tip */
+    S.tri(T(-.05,0,0), T(.22,0,s*.36), T(.38,.07,0), GOLD); S.tri(T(.38,.07,0), T(.22,0,s*.36), T(.85,0,0), shade(GOLD, .82));
+  }
+
+  /* legs */
+  const stand = -(q.ride);                              /* ground level seen from the body */
+  for (const side of [-1, 1]) {
+    for (const [hx, hy, plant, bend, thick] of [[-.72,-.16,-.66,1,.27], [.66,-.28,.95,-1,.21]]) {
+      const hip = [hx, hy, side * .40];
+      const onGround = [plant, stand + .1, side * .68];
+      const tucked = [hx - .75, hy - .62, side * .52];
+      const reaching = [hx + .55, hy - 1.15, side * .66];
+      const foot = lerp3(lerp3(onGround, tucked, q.tuck), reaching, q.reach);
+      const claw = [lerp(.38, .08, q.tuck), lerp(-.08, -.22, q.tuck)];
+      leg(S, hip, foot, bend, side, thick, claw);
+    }
+    wing(S, side, [.48, .46, side * .30], q.open, q.phase, q.amp, lerp(.05, .2, q.air));
+  }
+}
+
+/* ====================================================================== flight */
+const STAND = 1.25, HEIGHT = 7.2, CRUISE = .40, GLIDE = 2.3;
+const fly = {state: 'ground', clock: 0, theta: 0, end: 0, wantLand: false, rest: 4};
+const q = {air: 0, open: .0, amp: 0, speed: 3, crouch: 0, tuck: 0, reach: 0, jaw: 0, flare: 0, phase: 0, ride: STAND, dip: 0};
+const flakes = [];
+function burst(at, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rr(0, 6.28), v = rr(1.5, 4.5);
+    flakes.push({p: add(at, [Math.cos(a) * rr(.3, 1.8), .05, Math.sin(a) * rr(.3, 1.4)]), v: [Math.cos(a) * v, rr(.8, 3), Math.sin(a) * v],
+      spin: rr(3, 9), age: 0, life: rr(1.2, 2.6), c: [[.96,.6,.68], [.98,.82,.4], [.94,.9,.95]][i % 3]});
+  }
+}
+function setState(s) { fly.state = s; fly.clock = 0; }
+function step(dt) {
+  fly.clock += dt;
+  const goal = {air: 0, open: 0, amp: 0, speed: 3, crouch: 0, tuck: 0, reach: 0, jaw: 0, flare: 0};
+  let omega = 0, alt = 0, climb = 0;
+  if (fly.state === 'ground') {
+    const c = fly.clock % 9;
+    if (c > 5.5 && c < 8) { goal.open = .55; goal.amp = .18; goal.speed = 3.5; goal.jaw = c < 7 ? 1 : 0; }   /* stretch and roar */
+    if (fly.clock > fly.rest) setState('crouch');
+  } else if (fly.state === 'crouch') {
+    Object.assign(goal, {crouch: 1, open: 1, amp: .25, speed: 4});
+    if (fly.clock > 1.1) { setState('flight'); fly.theta = 0; fly.end = 0; burst([0, PERCH_Y, 0], 70); }
+  } else if (fly.state === 'flight') {
+    const landing = fly.end > 0 && fly.theta > fly.end - GLIDE;
+    const starting = fly.theta < 1.9;
+    /* gather speed on the way up, ease off on the way down */
+    omega = CRUISE * clamp(.16 + fly.clock * .24, 0, 1);
+    if (landing) omega = CRUISE * clamp(Math.sqrt((fly.end - fly.theta) / GLIDE), .11, 1);
+    fly.theta += omega * dt;
+    if (!fly.end && (fly.theta > 9.2 || fly.wantLand && fly.theta > 2.2)) {
+      fly.end = Math.ceil((fly.theta + GLIDE) / (Math.PI * 2)) * Math.PI * 2;
+    }
+    const gliding = !starting && !landing && Math.sin(fly.clock * .55) > .55;
+    Object.assign(goal, {air: 1, open: 1, tuck: 1, amp: gliding ? .07 : .52, speed: gliding ? 2 : 4.6});
+    if (starting) Object.assign(goal, {amp: .82, speed: 7.2, tuck: smooth(.25, 1.3, fly.theta), jaw: fly.theta < .7 ? 1 : 0});
+    const left = fly.end ? fly.end - fly.theta : 99;
+    if (landing && left < 1.15) Object.assign(goal, {reach: 1, tuck: 0, flare: 1, amp: .7, speed: 6.6});
+    if (fly.end && left < .012) { setState('touch'); fly.theta = 0; burst([0, PERCH_Y, 0], 90); q.dip = 1; }
+  } else {                                             /* touch down, then settle */
+    Object.assign(goal, {crouch: fly.clock < .5 ? 1 : 0, open: fly.clock < 1.1 ? 1 : 0, amp: fly.clock < 1.1 ? .3 : 0, speed: 3.5});
+    if (fly.clock > 2.6) { setState('ground'); fly.rest = 9; fly.wantLand = false; }
+  }
+  const ease = (k, rate) => q[k] += (goal[k] - q[k]) * (1 - Math.exp(-dt * rate));
+  ease('air', 2.2); ease('open', 2.8); ease('amp', 3.5); ease('speed', 2.5); ease('crouch', 5); ease('tuck', 3.2); ease('reach', 3.2); ease('jaw', 6); ease('flare', 2.5);
+  q.phase += q.speed * dt;
+  q.dip *= Math.exp(-dt * 3);
+
+  /* where the dragon is: a great circle that starts and ends on the rock */
+  const th = fly.theta;
+  if (fly.state === 'flight') {
+    const rise = x => smooth(0, 1.9, x) * (fly.end ? 1 - smooth(fly.end - GLIDE, fly.end, x) : 1);
+    alt = HEIGHT * rise(th);
+    climb = HEIGHT * (rise(th + .08) - rise(th - .08)) / (.16 * RADIUS);
+  }
+  const bodyBob = fly.state === 'flight' ? -Math.sin(q.phase) * .28 * q.amp * q.air : 0;
+  const hop = fly.state === 'flight' ? .5 * smooth(0, .25, th) * (1 - smooth(.3, 1.4, th)) : 0;
+  q.ride = STAND - q.crouch * .42 - q.dip * .3 + Math.sin(performance.now() * .0017) * .015 * (1 - q.air);
+  const pos = [RADIUS * Math.sin(th), PERCH_Y + q.ride + alt + bodyBob + hop, CENTER[2] + RADIUS * Math.cos(th)];
+  const flying = fly.state === 'flight' ? smooth(0, .8, th) * (fly.end ? smooth(0, 1, fly.end - th) : 1) : 0;
+  return {pos, heading: th, pitch: clamp(Math.atan(climb), -.45, .55) * .8 + q.flare * .48 + (fly.state === 'flight' ? .3 * smooth(0, .2, th) * (1 - smooth(0, 1.6, th)) : 0),
+          roll: -.34 * flying, alt: Math.max(0, pos[1] - PERCH_Y - STAND)};
+}
+
+/* ====================================================================== camera & input */
+let follow = true, yaw = 0, tilt = 0, zoom = 1, pinch = 0, last = 0;
+const cam = {at: [0, 3, 0], dist: 12.5};
+const ptr = new Map();
+cv.addEventListener('pointerdown', e => { ptr.set(e.pointerId, [e.clientX, e.clientY]); cv.setPointerCapture(e.pointerId); pinch = 0; });
+const up = e => { ptr.delete(e.pointerId); pinch = 0; };
+cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+cv.addEventListener('pointermove', e => {
+  const p = ptr.get(e.pointerId); if (!p) return;
+  const dx = e.clientX - p[0], dy = e.clientY - p[1];
+  ptr.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ptr.size === 1) { yaw -= dx * .006; tilt = clamp(tilt + dy * .004, -.25, .9); }
+  else {
+    const [a, b] = [...ptr.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (pinch) zoom = clamp(zoom * pinch / d, .5, 1.7);
+    pinch = d;
+  }
+});
+cv.addEventListener('wheel', e => { e.preventDefault(); zoom = clamp(zoom * Math.exp(e.deltaY * .001), .5, 1.7); }, {passive: false});
+const flyBtn = document.getElementById('fly'), camBtn = document.getElementById('cam');
+flyBtn.onclick = () => {
+  if (fly.state === 'ground') { fly.wantLand = false; setState('crouch'); }
+  else if (fly.state === 'flight' || fly.state === 'crouch') fly.wantLand = true;
+};
+camBtn.onclick = () => { follow = !follow; yaw = tilt = 0; zoom = 1; camBtn.textContent = follow ? 'Wide view' : 'Follow dragon'; };
+function label() {
+  const landing = fly.wantLand || fly.end > 0 || fly.state === 'touch';
+  const text = fly.state === 'ground' ? 'Take off' : landing ? 'Landing…' : 'Land';
+  if (flyBtn.textContent !== text) flyBtn.textContent = text;
+  flyBtn.disabled = fly.state !== 'ground' && landing;
+}
+
+/* ====================================================================== frame */
+const screen = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, screen);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,0, 1,-1,0, -1,1,0, 1,-1,0, 1,1,0, -1,1,0]), gl.STATIC_DRAW);
+
+function crane(S, at, heading, flap, s, col) {       /* small paper cranes far off */
+  const c = Math.cos(heading), n = Math.sin(heading);
+  const P = (x, y, z) => add(at, [(x * c + z * n) * s, y * s, (-x * n + z * c) * s]);
+  const w = Math.sin(flap) * .8;
+  for (const side of [-1, 1]) S.tri(P(.35,0,0), P(-.15, w, side * 1.2), P(-.35,0,0), side > 0 ? col : shade(col, .85));
+  S.tri(P(.2,-.05,0), P(.95,.5,0), P(.45,0,0), col); S.tri(P(.95,.5,0), P(1.15,.36,0), P(.82,.4,0), col);
+  S.tri(P(-.2,-.05,0), P(-1,.55,0), P(-.45,0,0), shade(col, .9));
+}
+
+function frame(ms) {
+  const t = ms / 1000, dt = Math.min(.05, last ? t - last : .016); last = t;
+  const dpr = Math.min(2, devicePixelRatio || 1);
+  const w = Math.round(cv.clientWidth * dpr), h = Math.round(cv.clientHeight * dpr);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  gl.viewport(0, 0, w, h);
+  const aspect = w / h;
+
+  const d = step(dt);
+  label();
+
+  /* build this frame's paper */
+  live.n = 0;
+  const ch = Math.cos(d.heading), sh = Math.sin(d.heading), cp = Math.cos(d.pitch), sp = Math.sin(d.pitch), cr = Math.cos(d.roll), sr = Math.sin(d.roll);
+  live.xf = v => {
+    const y1 = v[1] * cr - v[2] * sr, z1 = v[1] * sr + v[2] * cr;                /* bank  */
+    const x2 = v[0] * cp - y1 * sp, y2 = v[0] * sp + y1 * cp;                    /* climb */
+    return [d.pos[0] + x2 * ch + z1 * sh, d.pos[1] + y2, d.pos[2] - x2 * sh + z1 * ch];
+  };
+  buildDragon(live, q, t);
+  live.xf = p => p;
+  for (let i = flakes.length - 1; i >= 0; i--) {
+    const f = flakes[i]; f.age += dt;
+    if (f.age > f.life) { flakes.splice(i, 1); continue; }
+    f.v = [f.v[0] * (1 - dt * 1.6), f.v[1] - dt * 3.2, f.v[2] * (1 - dt * 1.6)];
+    f.p = add(f.p, mul(f.v, dt)); f.p[1] = Math.max(f.p[1], .15);
+    const a = f.age * f.spin, k = .16 * Math.min(1, (f.life - f.age) * 2);
+    live.tri(add(f.p, [Math.cos(a) * k, Math.sin(a) * k * .6, 0]), add(f.p, [-Math.cos(a) * k, 0, Math.sin(a) * k]), add(f.p, [0, -Math.sin(a) * k * .6, -k]), f.c);
+  }
+  for (let i = 0; i < 7; i++) {
+    const a = t * .09 + i * .16, rad = 23 + (i % 3) * 1.5;
+    crane(live, [CENTER[0] + Math.cos(a) * rad, 11 + (i % 3) * .9 + Math.sin(t + i) * .3, CENTER[2] + Math.sin(a) * rad], -a - Math.PI / 2, t * 4 + i * 1.3, .55, [.95,.92,.96]);
+  }
+  live.upload(gl.DYNAMIC_DRAW);
+
+  /* camera */
+  const k = 1 - Math.exp(-dt * 3.2);
+  const goalAt = follow ? add(d.pos, [0, .7 - d.alt * .06, 0]) : [0, 4.6, -10];
+  cam.at = lerp3(cam.at, goalAt, k);
+  cam.dist = lerp(cam.dist, follow ? 12.5 + d.alt * .16 : 31, k);
+  const dist = cam.dist * zoom * Math.max(1, Math.pow(1.3 / aspect, .84));
+  const a = yaw + (follow ? .32 : 0) + Math.sin(t * .11) * .07, p = clamp((follow ? .15 : .2) + tilt, -.05, 1.1);
+  const eye = add(cam.at, [Math.sin(a) * Math.cos(p) * dist, Math.sin(p) * dist, Math.cos(a) * Math.cos(p) * dist]);
+  eye[1] = Math.max(eye[1], 1.4);
+  const F = norm(sub(cam.at, eye)), R = norm(cross(F, [0, 1, 0])), U = cross(R, F);
+  const ly = Math.tan(.40), lx = ly * aspect, near = .5, far = 220;
+  const view = new Float32Array([R[0],U[0],-F[0],0, R[1],U[1],-F[1],0, R[2],U[2],-F[2],0, -dot(R,eye), -dot(U,eye), dot(F,eye), 1]);
+  const proj = new Float32Array([1/lx,0,0,0, 0,1/ly,0,0, 0,0,(far+near)/(near-far),-1, 0,0,2*far*near/(near-far),0]);
+
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(Sky.p);
+  gl.uniform3fv(Sky.u.uR, R); gl.uniform3fv(Sky.u.uU, U); gl.uniform3fv(Sky.u.uF, F);
+  gl.uniform2f(Sky.u.uLens, lx, ly); gl.uniform1f(Sky.u.uTime, t);
+  gl.bindBuffer(gl.ARRAY_BUFFER, screen);
+  for (let i = 1; i < 6; i++) gl.disableVertexAttribArray(i);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+  gl.enable(gl.DEPTH_TEST); gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(Paper.p);
+  gl.uniformMatrix4fv(Paper.u.uVP, false, mm(proj, view));
+  gl.uniform3fv(Paper.u.uEye, eye);
+  gl.uniform4f(Paper.u.uShadow, d.pos[0], d.pos[2], q.open * 3.6, .55 * Math.exp(-d.alt * .16));
+  gl.uniform2f(Paper.u.uDir, ch, -sh);
+  gl.uniform3f(Paper.u.uOff, 0, 0, 0);
+  world.draw();
+  gl.uniform3f(Paper.u.uOff, Math.sin(t * .04) * 3, 0, 0);
+  clouds.draw();
+  gl.uniform3f(Paper.u.uOff, 0, 0, 0);
+  live.draw();
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

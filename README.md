@@ -12,6 +12,7 @@ I first worked through a small lab to understand the basics, and then created my
 | [Water Lilies](water-lilies.html) | A living 3D pond where water lilies bloom on dark, rippling water. |
 | [Mother Bird](mother_bird%20.html) | A coded painting of a mother bird. |
 | [Ocean Whales](ocean_whales.html) | A coded painting of whales in the ocean. |
+| [Origami Dragon](origami_dragon.html) | A coded painting of an  origami dragon in origami world. |
 
 ## How to see them
 
@@ -85,6 +86,7 @@ Coded_Paintings/
 │       └── lesson_5.html   # ripples, reflection and bloom
 ├── mother_bird .html
 ├── ocean_whales.html
+├── origami_dragon.html
 ├── water-lilies.html
 └── README.md
 ```
