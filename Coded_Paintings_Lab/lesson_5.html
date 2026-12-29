@@ -1,0 +1,39 @@
+<canvas id="c" width="400" height="400" style="background:#12324A"></canvas>
+<script>
+const g = document.getElementById('c').getContext('2d');
+const ease = x => x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x);
+
+function flower(open, dir, alpha) {        // dir: 1 = real, -1 = reflection
+  g.globalAlpha = alpha;
+  g.fillStyle = '#8FB8F0';
+  g.strokeStyle = '#3B3F73';
+  for (let i = -3; i <= 3; i++) {
+    g.save();
+    g.translate(200, 200);
+    g.scale(1, dir);
+    g.rotate(i * 0.35 * open);             // petals fan out
+    g.beginPath();
+    g.ellipse(0, -50, 12, 50, 0, 0, 7);
+    g.fill(); g.stroke();
+    g.restore();
+  }
+  g.globalAlpha = 1;
+}
+
+function frame(ms) {
+  const t = ms / 1000;
+  g.clearRect(0, 0, 400, 400);
+
+  g.strokeStyle = 'rgba(143,184,240,0.3)';
+  for (let k = 0; k < 4; k++) {            // ripples
+    const r = (t * 30 + k * 50) % 200;
+    g.beginPath(); g.ellipse(200, 200, r, r * 0.3, 0, 0, 7); g.stroke();
+  }
+
+  const open = ease(t / 2);                // 0 to 1 in six seconds
+  flower(open, -1, 0.3);
+  flower(open, 1, 1);
+  requestAnimationFrame(frame);            // draw the next frame
+}
+requestAnimationFrame(frame);
+</script>

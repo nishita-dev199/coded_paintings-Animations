@@ -1,0 +1,29 @@
+<canvas id="c" width="400" height="400" style="background:#12324A"></canvas>
+<script>
+const g = document.getElementById('c').getContext('2d');
+
+// [petal count, length, colour], outer ring first
+const rings = [[14,170,'#BFE3F7'], [9,125,'#8FB8F0'], [8,85,'#8E8BE0'], [5,50,'#7A4FC0']];
+
+rings.forEach(([count, len, colour], r) => {
+  g.fillStyle = colour;
+  for (let i = 0; i < count; i++) {
+    const az = (i + r * 0.5) / count * 2 * Math.PI;   // direction of this petal
+    g.save();
+    g.translate(200, 200);
+    g.rotate(az);
+    g.beginPath();
+    g.ellipse(len / 2, 0, len / 2, len / 8, 0, 0, 2 * Math.PI);
+    g.fill();
+    g.restore();
+  }
+});
+
+g.fillStyle = '#F4C95D';                              // stamens
+for (let i = 0; i < 85; i++) {
+  const a = i * 1.5708, d = 3 * Math.sqrt(i);
+  g.beginPath();
+  g.arc(200 + d * Math.cos(a), 200 + d * Math.sin(a), 2, 0, 7);
+  g.fill();
+}
+</script>
