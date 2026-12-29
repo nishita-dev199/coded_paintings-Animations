@@ -57,6 +57,23 @@ It needs WebGL, which most modern browsers have turned on.
 - Draw order works like layers of paint: water, reflections, lily pads, flowers, then glow.
 - Easing makes the bloom start gently and finish gently.
 
+## Technical drawbacks
+
+These are the trade-offs of making a 3D painting like **Water Lilies** entirely in code:
+
+| Drawback | What it means |
+|---|---|
+| **Heavy GPU work** | The scene is redrawn nonstop, so a laptop can heat up, drain its battery or stutter. |
+| **Resolution is costly** | Doubling both width and height means about four times the pixel work. |
+| **Too many draw calls** | Each petal and stamen is sent separately, well over 1,000 calls per frame, which keeps the CPU busy too. |
+| **Faked realism** | Reflections are upside-down copies, and flowers cast no real shadows on each other or the pads. |
+| **Hard to design** | There is no drag-and-drop. I change numbers, refresh and look. |
+| **Hard to debug** | Shaders can't print values, and one small mistake can give a blank screen. |
+| **Device differences** | Old or weak devices may run it slowly or not at all. There is no recovery if the browser loses the graphics context. |
+| **Complex shapes are tough** | Petals suit maths well, but realistic animals are much harder, and a tool like Blender may suit them better. |
+
+For a small art project like this, I think these trade-offs are reasonable. Try it on your phone too, which is a good test of how heavy it is.
+
 ## Folder structure
 
 ```
